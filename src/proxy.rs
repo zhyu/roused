@@ -20,7 +20,7 @@ use std::time::Duration;
 
 const UNKNOWN_HOST_BODY: &[u8] = b"unknown host\n";
 const SHUTTING_DOWN_BODY: &[u8] = b"gateway shutting down\n";
-const LOADING_HTML_BODY: &[u8] = b"<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"5\"><title>Loading</title></head><body>Service is starting.</body></html>\n";
+const LOADING_HTML_BODY: &[u8] = include_bytes!("../web/static/loading.html");
 const LOADING_JSON_BODY: &[u8] = b"{\"status\":\"loading\",\"retry_after\":5}\n";
 
 pub struct RousedProxy {
@@ -701,5 +701,17 @@ mod tests {
         let mut post = RequestHeader::build("POST", b"/", Some(4)).unwrap();
         post.insert_header(ACCEPT, "text/html").unwrap();
         assert!(!prefers_html_loading(&post));
+    }
+
+    #[test]
+    fn loading_html_is_a_self_contained_dark_page() {
+        let page = std::str::from_utf8(LOADING_HTML_BODY).unwrap();
+
+        assert!(page.starts_with("<!doctype html>"));
+        assert!(page.contains("http-equiv=\"refresh\""));
+        assert!(page.contains("content=\"5\""));
+        assert!(page.contains("color-scheme: dark"));
+        assert!(page.contains("<style>"));
+        assert!(!page.contains("<script"));
     }
 }

@@ -16,7 +16,7 @@ use support::{
     read_response_head, send_request, unused_loopback_address, write_response,
 };
 
-const HTML_BODY: &[u8] = b"<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"5\"><title>Loading</title></head><body>Service is starting.</body></html>\n";
+const HTML_BODY: &[u8] = include_bytes!("../web/static/loading.html");
 const JSON_BODY: &[u8] = b"{\"status\":\"loading\",\"retry_after\":5}\n";
 const COOLDOWN: Duration = Duration::from_secs(5);
 const WAIT_TIMEOUT: Duration = Duration::from_secs(8);
