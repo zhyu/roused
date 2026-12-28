@@ -21,14 +21,47 @@ env:
 jobs:
   test:
     name: Format, lint, and test (macOS arm64)
-    runs-on: macos-latest
+    # Fork pull requests must not use the third-party runner.
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: getmac
+    timeout-minutes: 15
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
 
+      # The integration tests need the current user's GUI launchd domain, and the
+      # LaunchDaemon test also needs passwordless sudo.
+      - name: Report runner environment
+        run: |
+          sw_vers
+          echo "machine: $(uname -m), $(sysctl -n machdep.cpu.brand_string)"
+          echo "user: $(id -un) ($(id -u))"
+          echo "launchd session: $(launchctl managername)"
+          if launchctl print "gui/$(id -u)" >/dev/null 2>&1; then
+            echo "GUI launchd domain: available"
+          else
+            echo "::warning::GUI launchd domain: not available"
+          fi
+          if sudo -n true 2>/dev/null; then
+            echo "passwordless sudo: available"
+          else
+            echo "::warning::passwordless sudo: not available"
+          fi
+          for tool in rustup cargo cmake; do
+            echo "$tool: $(command -v "$tool" || echo "not installed")"
+          done
+
       - name: Install Rust toolchain
         run: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
+              https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
           rustup update stable
           rustup default stable
           rustup component add rustfmt clippy
@@ -45,9 +78,10 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          # Keep these apart from caches made on GitHub's runners, which use other paths.
+          key: getmac-${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-
+            getmac-${{ runner.os }}-cargo-
 
       - name: Check formatting
         run: cargo fmt --all -- --check
