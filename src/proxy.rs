@@ -843,8 +843,7 @@ mod tests {
         let page = std::str::from_utf8(LOADING_HTML_BODY).unwrap();
 
         assert!(page.starts_with("<!doctype html>"));
-        assert!(page.contains("http-equiv=\"refresh\""));
-        assert!(page.contains("content=\"5\""));
+        assert!(page.contains("http-equiv=\"refresh\" content=\"1\""));
         assert!(page.contains("color-scheme: dark"));
         assert!(page.contains("<style>"));
         assert!(!page.contains("<script"));
