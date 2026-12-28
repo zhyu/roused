@@ -6,7 +6,7 @@ use crate::wake::{WakeTarget, current_user_id, upstream_is_ready};
 use async_trait::async_trait;
 use bytes::Bytes;
 use http::header::{
-    ACCEPT, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderName,
+    ACCEPT, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderName, ORIGIN,
     PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, RETRY_AFTER, TE, TRAILER, TRANSFER_ENCODING, UPGRADE,
 };
 use http::{HeaderMap, Method};
@@ -60,6 +60,7 @@ pub struct RequestContext {
 
 struct ServiceRoute {
     upstream: SocketAddr,
+    rewrite_https_origin: bool,
     /// `None` for a proxy-only service, which Roused never starts or stops.
     managed: Option<ManagedService>,
 }
@@ -94,6 +95,7 @@ impl RousedProxy {
                     service.host().to_owned(),
                     Arc::new(ServiceRoute {
                         upstream: service.upstream(),
+                        rewrite_https_origin: service.rewrite_https_origin(),
                         managed,
                     }),
                 )
@@ -232,6 +234,14 @@ impl ProxyHttp for RousedProxy {
     ) -> Result<()> {
         strip_request_hop_headers(upstream_request, context.websocket);
         apply_forwarded_headers(upstream_request, context)?;
+        if context.tls
+            && context
+                .route
+                .as_ref()
+                .is_some_and(|route| route.rewrite_https_origin)
+        {
+            rewrite_same_origin_to_http(upstream_request)?;
+        }
 
         // Pingora reads the downstream body incrementally, but after removing the
         // inbound framing header it needs explicit H1 framing for the upstream.
@@ -392,6 +402,34 @@ fn apply_forwarded_headers(request: &mut RequestHeader, context: &RequestContext
         request.insert_header("X-Forwarded-Host", host.as_str())?;
     }
     request.insert_header("X-Forwarded-Port", context.listener_port.to_string())?;
+    Ok(())
+}
+
+/// Presents the page's own `https` origin as `http`, for an upstream that only
+/// knows its plaintext side. Any other origin must reach the upstream unchanged
+/// so that its cross-origin checks still reject it.
+fn rewrite_same_origin_to_http(request: &mut RequestHeader) -> Result<()> {
+    let mut origins = request.headers.get_all(ORIGIN).iter();
+    let (Some(origin), None) = (origins.next(), origins.next()) else {
+        return Ok(());
+    };
+    let (Some(authority), Some(host)) = (
+        origin
+            .to_str()
+            .ok()
+            .and_then(|origin| origin.strip_prefix("https://")),
+        request
+            .headers
+            .get(HOST)
+            .and_then(|host| host.to_str().ok()),
+    ) else {
+        return Ok(());
+    };
+    if !authority.eq_ignore_ascii_case(host) {
+        return Ok(());
+    }
+    let rewritten = format!("http://{authority}");
+    request.insert_header(ORIGIN, rewritten)?;
     Ok(())
 }
 
@@ -629,6 +667,46 @@ mod tests {
         ] {
             assert!(!request.headers.contains_key(name), "{name}");
         }
+    }
+
+    #[test]
+    fn only_the_requests_own_https_origin_is_rewritten() {
+        let rewrite = |host: &str, origins: &[&str]| {
+            let mut request = RequestHeader::build(Method::POST, b"/", None).unwrap();
+            request.insert_header(HOST, host).unwrap();
+            for origin in origins {
+                request.append_header(ORIGIN, *origin).unwrap();
+            }
+            rewrite_same_origin_to_http(&mut request).unwrap();
+            request
+                .headers
+                .get_all(ORIGIN)
+                .iter()
+                .map(|value| value.to_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            rewrite("app.test", &["https://app.test"]),
+            ["http://app.test"]
+        );
+        assert_eq!(
+            rewrite("App.test:8443", &["https://app.test:8443"]),
+            ["http://app.test:8443"]
+        );
+        for unchanged in [
+            "https://evil.test",
+            "https://app.test.evil.test",
+            "https://sub.app.test",
+            "https://app.test:8443",
+            "http://app.test",
+            "null",
+        ] {
+            assert_eq!(rewrite("app.test", &[unchanged]), [unchanged]);
+        }
+        let repeated = ["https://app.test", "https://evil.test"];
+        assert_eq!(rewrite("app.test", &repeated), repeated);
+        assert!(rewrite("app.test", &[]).is_empty());
     }
 
     #[test]

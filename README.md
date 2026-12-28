@@ -194,6 +194,7 @@ status 2. Both generation commands refuse to overwrite an existing output.
 | `services[].upstream` | yes | Literal loopback IP socket with a nonzero port. |
 | `services[].launchd_label` | unless `managed = false` | Label of an already-bootstrapped job in `gui/$UID`. |
 | `services[].managed` | no | Defaults to `true`. Set to `false` for a proxy-only service that Roused never starts or stops. |
+| `services[].rewrite_https_origin` | no | Defaults to `false`. Set to `true` for an upstream that accepts only its own `http` origin. |
 | `services[].idle_timeout_seconds` | no | Nonzero idle interval; defaults to 1,800 seconds. |
 | `services[].can_stop_command` | no | Nonempty direct argv. The executable in element zero must be an absolute path. |
 
@@ -219,6 +220,14 @@ label cannot silently disable lifecycle management. While the upstream is not
 accepting connections, requests receive `502 Bad Gateway` with
 `Cache-Control: no-store` and body `upstream unavailable\n`, not the loading
 response.
+
+Some upstreams serve only plain HTTP and reject a browser's `Origin` unless it
+is `http://` plus the request's `Host`, so their pages load over HTTPS but every
+login or other POST fails. For such a service, set `rewrite_https_origin = true`.
+On the TLS listener, an `Origin` equal to `https://` plus the request's own
+`Host` is then sent upstream with the `http` scheme. Any other origin, including
+one from another site, is forwarded unchanged so the upstream can still reject
+it. Requests on the plain listener are never rewritten.
 
 `[tls]` is optional. When present, Roused opens both the plain HTTP listener
 and the TLS listener and serves the same routes on both. The certificate must
