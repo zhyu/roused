@@ -12,7 +12,6 @@ pub(crate) const LAUNCH_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const RETRY_COOLDOWN: Duration = Duration::from_secs(5);
 
 pub(crate) struct WakeTarget {
-    upstream: std::net::SocketAddr,
     launchd_label: String,
     user_id: u32,
     state: Mutex<LaunchState>,
@@ -46,44 +45,29 @@ struct CommandSpec {
     timeout: Duration,
 }
 
+pub(crate) async fn upstream_is_ready(upstream: std::net::SocketAddr) -> bool {
+    matches!(
+        timeout(READINESS_TIMEOUT, TcpStream::connect(upstream)).await,
+        Ok(Ok(_))
+    )
+}
+
 impl WakeTarget {
-    pub(crate) fn new(
-        upstream: std::net::SocketAddr,
-        launchd_label: String,
-        user_id: u32,
-    ) -> Arc<Self> {
-        Self::with_launcher(
-            upstream,
-            launchd_label,
-            user_id,
-            Arc::new(LaunchctlLauncher),
-        )
+    pub(crate) fn new(launchd_label: String, user_id: u32) -> Arc<Self> {
+        Self::with_launcher(launchd_label, user_id, Arc::new(LaunchctlLauncher))
     }
 
     pub(crate) fn with_launcher(
-        upstream: std::net::SocketAddr,
         launchd_label: String,
         user_id: u32,
         launcher: Arc<dyn Launcher>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            upstream,
             launchd_label,
             user_id,
             state: Mutex::new(LaunchState::Eligible),
             launcher,
         })
-    }
-
-    pub(crate) fn upstream(&self) -> std::net::SocketAddr {
-        self.upstream
-    }
-
-    pub(crate) async fn is_ready(&self) -> bool {
-        matches!(
-            timeout(READINESS_TIMEOUT, TcpStream::connect(self.upstream)).await,
-            Ok(Ok(_))
-        )
     }
 
     pub(crate) fn request_launch(self: &Arc<Self>) {
@@ -215,12 +199,7 @@ mod tests {
     #[test]
     fn concurrent_requests_and_cooldown_deduplicate_launches() {
         let launcher = Arc::new(CountingLauncher::default());
-        let target = WakeTarget::with_launcher(
-            "127.0.0.1:19001".parse().unwrap(),
-            "net.test.wake".to_owned(),
-            501,
-            launcher.clone(),
-        );
+        let target = WakeTarget::with_launcher("net.test.wake".to_owned(), 501, launcher.clone());
         let barrier = Arc::new(Barrier::new(20));
         std::thread::scope(|scope| {
             for _ in 0..20 {
@@ -253,11 +232,7 @@ mod tests {
 
     #[test]
     fn launchctl_command_is_fixed_and_has_no_force_flag() {
-        let target = WakeTarget::new(
-            "127.0.0.1:19001".parse().unwrap(),
-            "net.test.wake".to_owned(),
-            502,
-        );
+        let target = WakeTarget::new("net.test.wake".to_owned(), 502);
         assert_eq!(
             target.command_spec(),
             CommandSpec {
@@ -278,12 +253,7 @@ mod tests {
     #[test]
     fn intentional_stop_makes_the_next_wake_immediately_eligible() {
         let launcher = Arc::new(CountingLauncher::default());
-        let target = WakeTarget::with_launcher(
-            "127.0.0.1:19001".parse().unwrap(),
-            "net.test.wake".to_owned(),
-            501,
-            launcher.clone(),
-        );
+        let target = WakeTarget::with_launcher("net.test.wake".to_owned(), 501, launcher.clone());
         target.request_launch();
         assert_eq!(launcher.calls.load(Ordering::SeqCst), 1);
         target.launch_finished_at(Instant::now());
@@ -316,13 +286,12 @@ mod tests {
     async fn readiness_reflects_the_loopback_listener() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        let target = WakeTarget::new(address, "net.test.ready".to_owned(), 501);
-        assert!(target.is_ready().await);
+        assert!(upstream_is_ready(address).await);
         drop(listener);
         let deadline = Instant::now() + Duration::from_secs(1);
-        while target.is_ready().await && Instant::now() < deadline {
+        while upstream_is_ready(address).await && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(!target.is_ready().await);
+        assert!(!upstream_is_ready(address).await);
     }
 }

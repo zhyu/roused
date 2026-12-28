@@ -192,13 +192,33 @@ status 2. Both generation commands refuse to overwrite an existing output.
 | `tls.key` | with `[tls]` | Absolute path to the matching PEM private key. |
 | `services[].host` | yes | ASCII DNS hostname without a port. Matching is case-insensitive and accepts one terminal dot or the connection's listener port on requests. |
 | `services[].upstream` | yes | Literal loopback IP socket with a nonzero port. |
-| `services[].launchd_label` | yes | Label of an already-bootstrapped job in `gui/$UID`. |
+| `services[].launchd_label` | unless `managed = false` | Label of an already-bootstrapped job in `gui/$UID`. |
+| `services[].managed` | no | Defaults to `true`. Set to `false` for a proxy-only service that Roused never starts or stops. |
 | `services[].idle_timeout_seconds` | no | Nonzero idle interval; defaults to 1,800 seconds. |
 | `services[].can_stop_command` | no | Nonempty direct argv. The executable in element zero must be an absolute path. |
 
 At least one service is required. Normalized hosts, upstreams, and launchd
 labels must be unique. Unknown fields and any invalid entry reject the entire
 configuration.
+
+A service that is always running, or that something else starts and stops, can
+be proxy-only:
+
+```toml
+[[services]]
+host = "always-on.apps.home.arpa"
+upstream = "127.0.0.1:9003"
+managed = false
+```
+
+Roused only forwards requests to it: there is no wake, idle timer, stop check,
+or shutdown cleanup. `launchd_label`, `idle_timeout_seconds`, and
+`can_stop_command` are rejected alongside `managed = false`. An entry with
+neither `launchd_label` nor `managed = false` is also rejected, so a forgotten
+label cannot silently disable lifecycle management. While the upstream is not
+accepting connections, requests receive `502 Bad Gateway` with
+`Cache-Control: no-store` and body `upstream unavailable\n`, not the loading
+response.
 
 `[tls]` is optional. When present, Roused opens both the plain HTTP listener
 and the TLS listener and serves the same routes on both. The certificate must

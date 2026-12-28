@@ -750,11 +750,7 @@ mod tests {
         idle_timeout: Duration,
         command: Option<Vec<String>>,
     ) -> Arc<ServiceLifecycle> {
-        let wake_target = WakeTarget::new(
-            "127.0.0.1:19003".parse().unwrap(),
-            "net.test.lifecycle".to_owned(),
-            501,
-        );
+        let wake_target = WakeTarget::new("net.test.lifecycle".to_owned(), 501);
         ServiceLifecycle::new_at(
             "net.test.lifecycle".to_owned(),
             501,
@@ -969,7 +965,6 @@ mod tests {
     fn idle_and_shutdown_stop_attempts_wait_for_an_in_progress_wake() {
         let start = Instant::now();
         let wake_target = WakeTarget::with_launcher(
-            "127.0.0.1:19004".parse().unwrap(),
             "net.test.lifecycle.waking".to_owned(),
             501,
             Arc::new(PendingLauncher),

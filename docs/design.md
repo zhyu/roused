@@ -4,6 +4,8 @@ Date fixed: 2026-07-18
 
 Optional TLS listener added: 2026-10-21.
 
+Proxy-only services added: 2026-12-28.
+
 ## Product contract
 
 Roused is an HTTP-aware activation proxy for native services on one macOS home
@@ -68,6 +70,11 @@ upstream = "127.0.0.1:6800"
 launchd_label = "net.example.aria2"
 idle_timeout_seconds = 1800
 can_stop_command = ["/absolute/path/to/aria2-can-stop"]
+
+[[services]]
+host = "always-on.apps.home.arpa"
+upstream = "127.0.0.1:9003"
+managed = false
 ```
 
 `can_stop_command` is optional and the idle timeout defaults to 1,800 seconds.
@@ -82,8 +89,16 @@ certificate/key pair.
 Reject unknown keys, duplicate normalized hosts, duplicate labels or
 upstreams, non-loopback upstreams, invalid launchd labels, zero idle timeouts,
 an empty command or non-absolute command executable, and invalid or incomplete
-TLS configuration. One service entry represents one host, launchd job, and
-upstream; aliases are not supported.
+TLS configuration. One managed service entry represents one host, launchd job,
+and upstream; aliases are not supported.
+
+`managed = false` declares a proxy-only service. It has no lifecycle: Roused
+never wakes, idles, checks, or stops it, including during gateway shutdown.
+Reject any lifecycle field on such an entry, and reject an entry that has
+neither `launchd_label` nor `managed = false`. Its requests use the same
+readiness connect and proxy path; while the upstream is unavailable they
+receive `502` with `Cache-Control: no-store` and body `upstream unavailable\n`,
+never the loading response.
 
 The lifecycle fields are parsed in Milestone 1 so the configuration format is
 stable, but they must not trigger launchd or idle behavior until their named
