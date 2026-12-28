@@ -294,8 +294,9 @@ fn reject_existing_agent(label: &str, account: &Account) -> Result<()> {
     }
     if loaded || agent_plist.exists() {
         return Err(format!(
-            "{label} is still set up as a LaunchAgent for {}; as that user, run `brew services stop roused`, or unload the agent and remove {}",
+            "{label} is still set up as a LaunchAgent for {}; as that user, run `launchctl bootout gui/{}/{label}` and remove {}",
             account.name,
+            account.uid,
             agent_plist.display()
         )
         .into());

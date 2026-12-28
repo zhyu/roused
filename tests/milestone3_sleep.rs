@@ -1291,25 +1291,32 @@ impl GatewayLaunchAgentFixture {
         let plist = directory.path().join("gateway.plist");
         let stderr_log = directory.path().join(format!("{label}.stderr.log"));
         let binary = Path::new(env!("CARGO_BIN_EXE_roused"));
-        let generated = Command::new(binary)
-            .arg("init-gateway-plist")
-            .arg("--label")
-            .arg(&label)
-            .arg("--config")
-            .arg(&configuration_path)
-            .arg("--output")
-            .arg(&plist)
-            .arg("--program")
-            .arg(binary)
-            .arg("--log-dir")
-            .arg(directory.path())
-            .output()
-            .expect("generate gateway fixture plist");
-        assert!(
-            generated.status.success(),
-            "gateway plist generation failed: {}",
-            String::from_utf8_lossy(&generated.stderr)
-        );
+        fs::write(
+            &plist,
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{label}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{}</string>
+    <string>{}</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ExitTimeOut</key><integer>30</integer>
+  <key>StandardErrorPath</key><string>{}</string>
+</dict>
+</plist>
+"#,
+                xml_escape(&binary.display().to_string()),
+                xml_escape(&configuration_path.display().to_string()),
+                xml_escape(&stderr_log.display().to_string())
+            ),
+        )
+        .expect("write gateway fixture plist");
         assert_plist_is_valid(&plist);
 
         Self {

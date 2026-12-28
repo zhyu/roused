@@ -78,31 +78,12 @@ pub struct DaemonUser<'a> {
     pub home: &'a Path,
 }
 
-pub fn gateway_plist_xml(
-    label: &str,
-    program: &Path,
-    config: &Path,
-    log_dir: &Path,
-) -> Result<String, SetupError> {
-    plist_xml(label, program, config, log_dir, None)
-}
-
 pub fn gateway_daemon_plist_xml(
     label: &str,
     program: &Path,
     config: &Path,
     log_dir: &Path,
     user: DaemonUser<'_>,
-) -> Result<String, SetupError> {
-    plist_xml(label, program, config, log_dir, Some(user))
-}
-
-fn plist_xml(
-    label: &str,
-    program: &Path,
-    config: &Path,
-    log_dir: &Path,
-    user: Option<DaemonUser<'_>>,
 ) -> Result<String, SetupError> {
     if !valid_launchd_label(label) {
         return Err(SetupError::InvalidLabel);
@@ -126,8 +107,10 @@ fn plist_xml(
     let stderr_log_path = log_dir.join(format!("{label}.stderr.log"));
     let stdout_log = validated_path("standard output log", &stdout_log_path)?;
     let stderr_log = validated_path("standard error log", &stderr_log_path)?;
+    validate_xml_string("user name", user.name)?;
+    let home = validated_path("home directory", user.home)?;
 
-    let mut entries = vec![
+    let plist = PropertyListValue::Dictionary(vec![
         ("Label", PropertyListValue::String(label)),
         (
             "ProgramArguments",
@@ -141,21 +124,16 @@ fn plist_xml(
         ("ExitTimeOut", PropertyListValue::Integer(30)),
         ("StandardOutPath", PropertyListValue::String(stdout_log)),
         ("StandardErrorPath", PropertyListValue::String(stderr_log)),
-    ];
-    let mut xml = String::from(XML_PREFIX);
-    if let Some(user) = &user {
-        validate_xml_string("user name", user.name)?;
-        let home = validated_path("home directory", user.home)?;
-        entries.push(("UserName", PropertyListValue::String(user.name)));
+        ("UserName", PropertyListValue::String(user.name)),
         // Stop checks may rely on HOME, so do not depend on launchd's defaults.
-        entries.push((
+        (
             "EnvironmentVariables",
             PropertyListValue::Dictionary(vec![("HOME", PropertyListValue::String(home))]),
-        ));
-        xml.push_str(DAEMON_PLIST_MARKER);
-        xml.push('\n');
-    }
-    let plist = PropertyListValue::Dictionary(entries);
+        ),
+    ]);
+    let mut xml = String::from(XML_PREFIX);
+    xml.push_str(DAEMON_PLIST_MARKER);
+    xml.push('\n');
     plist.write_xml(&mut xml, 0);
     xml.push_str("</plist>\n");
     Ok(xml)
@@ -270,6 +248,24 @@ fn write_escaped_xml(output: &mut String, value: &str) {
 mod tests {
     use super::*;
 
+    fn plist_for_example_user(
+        label: &str,
+        program: &Path,
+        config: &Path,
+        log_dir: &Path,
+    ) -> Result<String, SetupError> {
+        gateway_daemon_plist_xml(
+            label,
+            program,
+            config,
+            log_dir,
+            DaemonUser {
+                name: "example",
+                home: Path::new("/Users/example"),
+            },
+        )
+    }
+
     #[test]
     fn generates_deterministic_gateway_plist_and_escapes_every_string() {
         let label = "net.example.&<>\"'";
@@ -277,8 +273,8 @@ mod tests {
         let config = Path::new("/Users/example/Roused & <Config>/roused\"'.toml");
         let log_dir = Path::new("/tmp");
 
-        let first = gateway_plist_xml(label, program, config, log_dir).unwrap();
-        let second = gateway_plist_xml(label, program, config, log_dir).unwrap();
+        let first = plist_for_example_user(label, program, config, log_dir).unwrap();
+        let second = plist_for_example_user(label, program, config, log_dir).unwrap();
 
         assert_eq!(first, second);
         assert!(first.contains("<string>net.example.&amp;&lt;&gt;&quot;&apos;</string>"));
@@ -304,16 +300,12 @@ mod tests {
     }
 
     #[test]
-    fn daemon_plist_sets_an_escaped_user_and_home_only_for_the_daemon() {
-        let program = Path::new("/bin/roused");
-        let config = Path::new("/tmp/a.toml");
-        let log_dir = Path::new("/tmp");
-        let agent = gateway_plist_xml("net.example.roused", program, config, log_dir).unwrap();
-        let daemon = gateway_daemon_plist_xml(
+    fn sets_an_escaped_user_and_home() {
+        let plist = gateway_daemon_plist_xml(
             "net.example.roused",
-            program,
-            config,
-            log_dir,
+            Path::new("/bin/roused"),
+            Path::new("/tmp/a.toml"),
+            Path::new("/tmp"),
             DaemonUser {
                 name: "example",
                 home: Path::new("/Users/a & b"),
@@ -321,18 +313,15 @@ mod tests {
         )
         .unwrap();
 
-        assert!(daemon.contains(DAEMON_PLIST_MARKER));
-        assert!(daemon.contains("<key>UserName</key>\n  <string>example</string>"));
-        assert!(daemon.contains("<key>HOME</key>\n    <string>/Users/a &amp; b</string>"));
-        for daemon_only in [DAEMON_PLIST_MARKER, "UserName", "EnvironmentVariables"] {
-            assert!(!agent.contains(daemon_only));
-        }
+        assert!(plist.contains(DAEMON_PLIST_MARKER));
+        assert!(plist.contains("<key>UserName</key>\n  <string>example</string>"));
+        assert!(plist.contains("<key>HOME</key>\n    <string>/Users/a &amp; b</string>"));
     }
 
     #[test]
     fn rejects_invalid_labels_and_paths() {
         assert!(matches!(
-            gateway_plist_xml(
+            plist_for_example_user(
                 "bad label",
                 Path::new("/bin/roused"),
                 Path::new("/tmp/a.toml"),
@@ -341,7 +330,7 @@ mod tests {
             Err(SetupError::InvalidLabel)
         ));
         assert!(matches!(
-            gateway_plist_xml(
+            plist_for_example_user(
                 "net.example.roused",
                 Path::new("relative/roused"),
                 Path::new("/tmp/a.toml"),
@@ -353,7 +342,7 @@ mod tests {
             })
         ));
         assert!(matches!(
-            gateway_plist_xml(
+            plist_for_example_user(
                 "net.example.roused",
                 Path::new("/bin/roused"),
                 Path::new("relative/a.toml"),
@@ -365,7 +354,7 @@ mod tests {
             })
         ));
         assert!(matches!(
-            gateway_plist_xml(
+            plist_for_example_user(
                 "net.example.roused",
                 Path::new("/bin/roused"),
                 Path::new("/tmp/a.toml"),
@@ -377,7 +366,7 @@ mod tests {
             })
         ));
         assert!(matches!(
-            gateway_plist_xml(
+            plist_for_example_user(
                 "net.example.roused",
                 Path::new("/bin/roused"),
                 Path::new("/tmp/bad\u{1}.toml"),
@@ -398,7 +387,7 @@ mod tests {
         fs::write(&regular_file, b"not a directory\n").expect("write regular-file fixture");
 
         assert!(matches!(
-            gateway_plist_xml(
+            plist_for_example_user(
                 "net.example.roused",
                 Path::new("/bin/roused"),
                 Path::new("/tmp/a.toml"),
@@ -407,7 +396,7 @@ mod tests {
             Err(SetupError::LogDirectoryUnavailable { path, .. }) if path == missing
         ));
         assert!(matches!(
-            gateway_plist_xml(
+            plist_for_example_user(
                 "net.example.roused",
                 Path::new("/bin/roused"),
                 Path::new("/tmp/a.toml"),
@@ -425,7 +414,7 @@ mod tests {
 
         let program = PathBuf::from(OsString::from_vec(b"/tmp/roused-\xff".to_vec()));
         assert!(matches!(
-            gateway_plist_xml(
+            plist_for_example_user(
                 "net.example.roused",
                 &program,
                 Path::new("/tmp/a.toml"),
@@ -439,7 +428,7 @@ mod tests {
 
         let log_dir = PathBuf::from(OsString::from_vec(b"/tmp/roused-logs-\xff".to_vec()));
         assert!(matches!(
-            gateway_plist_xml(
+            plist_for_example_user(
                 "net.example.roused",
                 Path::new("/bin/roused"),
                 Path::new("/tmp/a.toml"),
@@ -463,7 +452,7 @@ mod tests {
         fs::create_dir(&real_log_dir).expect("create real log directory");
         symlink(&real_log_dir, &selected_log_dir).expect("create log directory symlink");
 
-        let plist = gateway_plist_xml(
+        let plist = plist_for_example_user(
             "net.example.roused",
             Path::new("/bin/roused"),
             Path::new("/tmp/a.toml"),
