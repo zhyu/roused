@@ -31,15 +31,14 @@ struct RawTls {
 struct RawService {
     host: String,
     upstream: String,
-    launchd_label: String,
-    #[serde(default = "default_idle_timeout_seconds")]
-    idle_timeout_seconds: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    managed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    launchd_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    idle_timeout_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     can_stop_command: Option<Vec<String>>,
-}
-
-fn default_idle_timeout_seconds() -> u64 {
-    DEFAULT_IDLE_TIMEOUT_SECONDS
 }
 
 #[derive(Debug)]
@@ -60,6 +59,12 @@ pub struct TlsConfig {
 pub struct ServiceConfig {
     host: String,
     upstream: SocketAddr,
+    lifecycle: Option<LifecycleConfig>,
+}
+
+/// How Roused starts and stops a managed service.
+#[derive(Debug)]
+pub struct LifecycleConfig {
     launchd_label: String,
     idle_timeout_seconds: u64,
     can_stop_command: Option<Vec<String>>,
@@ -74,15 +79,17 @@ impl Config {
                 RawService {
                     host: "first-service.apps.home.arpa".into(),
                     upstream: "127.0.0.1:9001".into(),
-                    launchd_label: "net.example.first-service".into(),
-                    idle_timeout_seconds: DEFAULT_IDLE_TIMEOUT_SECONDS,
+                    managed: None,
+                    launchd_label: Some("net.example.first-service".into()),
+                    idle_timeout_seconds: Some(DEFAULT_IDLE_TIMEOUT_SECONDS),
                     can_stop_command: None,
                 },
                 RawService {
                     host: "second-service.apps.home.arpa".into(),
                     upstream: "127.0.0.1:9002".into(),
-                    launchd_label: "net.example.second-service".into(),
-                    idle_timeout_seconds: DEFAULT_IDLE_TIMEOUT_SECONDS,
+                    managed: None,
+                    launchd_label: Some("net.example.second-service".into()),
+                    idle_timeout_seconds: Some(DEFAULT_IDLE_TIMEOUT_SECONDS),
                     can_stop_command: None,
                 },
             ],
@@ -168,24 +175,22 @@ impl Config {
                 )));
             }
 
-            if !valid_launchd_label(&raw_service.launchd_label) {
-                return Err(ConfigError::Invalid(format!(
-                    "service {service_number} launchd_label is invalid"
-                )));
-            }
-            if raw_service.idle_timeout_seconds == 0 {
-                return Err(ConfigError::Invalid(format!(
-                    "service {service_number} idle_timeout_seconds must be greater than zero"
-                )));
-            }
-            validate_command(raw_service.can_stop_command.as_deref(), service_number)?;
+            let lifecycle = parse_lifecycle(
+                raw_service.managed,
+                raw_service.launchd_label,
+                raw_service.idle_timeout_seconds,
+                raw_service.can_stop_command,
+                service_number,
+            )?;
 
             if services.contains_key(&host) {
                 return Err(ConfigError::Invalid(format!(
                     "service {service_number} duplicates normalized host {host}"
                 )));
             }
-            if !labels.insert(raw_service.launchd_label.clone()) {
+            if let Some(lifecycle) = &lifecycle
+                && !labels.insert(lifecycle.launchd_label.clone())
+            {
                 return Err(ConfigError::Invalid(format!(
                     "service {service_number} duplicates a launchd_label"
                 )));
@@ -201,9 +206,7 @@ impl Config {
                 ServiceConfig {
                     host,
                     upstream,
-                    launchd_label: raw_service.launchd_label,
-                    idle_timeout_seconds: raw_service.idle_timeout_seconds,
-                    can_stop_command: raw_service.can_stop_command,
+                    lifecycle,
                 },
             );
         }
@@ -256,6 +259,13 @@ impl ServiceConfig {
         self.upstream
     }
 
+    /// Returns `None` for a proxy-only service (`managed = false`).
+    pub fn lifecycle(&self) -> Option<&LifecycleConfig> {
+        self.lifecycle.as_ref()
+    }
+}
+
+impl LifecycleConfig {
     pub fn launchd_label(&self) -> &str {
         &self.launchd_label
     }
@@ -267,6 +277,53 @@ impl ServiceConfig {
     pub fn can_stop_command(&self) -> Option<&[String]> {
         self.can_stop_command.as_deref()
     }
+}
+
+fn parse_lifecycle(
+    managed: Option<bool>,
+    launchd_label: Option<String>,
+    idle_timeout_seconds: Option<u64>,
+    can_stop_command: Option<Vec<String>>,
+    service_number: usize,
+) -> Result<Option<LifecycleConfig>, ConfigError> {
+    if managed == Some(false) {
+        for (field, present) in [
+            ("launchd_label", launchd_label.is_some()),
+            ("idle_timeout_seconds", idle_timeout_seconds.is_some()),
+            ("can_stop_command", can_stop_command.is_some()),
+        ] {
+            if present {
+                return Err(ConfigError::Invalid(format!(
+                    "service {service_number} {field} cannot be used with managed = false"
+                )));
+            }
+        }
+        return Ok(None);
+    }
+
+    let Some(launchd_label) = launchd_label else {
+        return Err(ConfigError::Invalid(format!(
+            "service {service_number} must set launchd_label, or managed = false for proxy-only"
+        )));
+    };
+    if !valid_launchd_label(&launchd_label) {
+        return Err(ConfigError::Invalid(format!(
+            "service {service_number} launchd_label is invalid"
+        )));
+    }
+    let idle_timeout_seconds = idle_timeout_seconds.unwrap_or(DEFAULT_IDLE_TIMEOUT_SECONDS);
+    if idle_timeout_seconds == 0 {
+        return Err(ConfigError::Invalid(format!(
+            "service {service_number} idle_timeout_seconds must be greater than zero"
+        )));
+    }
+    validate_command(can_stop_command.as_deref(), service_number)?;
+
+    Ok(Some(LifecycleConfig {
+        launchd_label,
+        idle_timeout_seconds,
+        can_stop_command,
+    }))
 }
 
 fn validate_command(command: Option<&[String]>, service_number: usize) -> Result<(), ConfigError> {
@@ -432,9 +489,10 @@ launchd_label = "net.test.alpha"
         assert_eq!(config.listen(), "127.0.0.1:8080".parse().unwrap());
         assert_eq!(service.host(), "alpha.apps.test");
         assert_eq!(service.upstream(), "127.0.0.1:9001".parse().unwrap());
-        assert_eq!(service.launchd_label(), "net.test.alpha");
-        assert_eq!(service.idle_timeout_seconds(), 1_800);
-        assert!(service.can_stop_command().is_none());
+        let lifecycle = service.lifecycle().expect("managed service");
+        assert_eq!(lifecycle.launchd_label(), "net.test.alpha");
+        assert_eq!(lifecycle.idle_timeout_seconds(), 1_800);
+        assert!(lifecycle.can_stop_command().is_none());
     }
 
     #[test]
@@ -483,10 +541,16 @@ launchd_label = "net.test.alpha"
         assert_eq!(services.len(), 2);
         assert_eq!(services[0].host(), "first-service.apps.home.arpa");
         assert_eq!(services[0].upstream(), "127.0.0.1:9001".parse().unwrap());
-        assert_eq!(services[0].launchd_label(), "net.example.first-service");
+        assert_eq!(
+            services[0].lifecycle().unwrap().launchd_label(),
+            "net.example.first-service"
+        );
         assert_eq!(services[1].host(), "second-service.apps.home.arpa");
         assert_eq!(services[1].upstream(), "127.0.0.1:9002".parse().unwrap());
-        assert_eq!(services[1].launchd_label(), "net.example.second-service");
+        assert_eq!(
+            services[1].lifecycle().unwrap().launchd_label(),
+            "net.example.second-service"
+        );
     }
 
     #[test]
@@ -496,9 +560,45 @@ launchd_label = "net.test.alpha"
             "launchd_label = \"net.test.alpha\"\nidle_timeout_seconds = 42\ncan_stop_command = [\"/opt/test/check\", \"\"]",
         );
         let config = Config::from_toml(&input).unwrap();
-        let service = config.services().next().unwrap();
-        assert_eq!(service.idle_timeout_seconds(), 42);
-        assert_eq!(service.can_stop_command().unwrap(), ["/opt/test/check", ""]);
+        let lifecycle = config.services().next().unwrap().lifecycle().unwrap();
+        assert_eq!(lifecycle.idle_timeout_seconds(), 42);
+        assert_eq!(
+            lifecycle.can_stop_command().unwrap(),
+            ["/opt/test/check", ""]
+        );
+    }
+
+    #[test]
+    fn parses_proxy_only_service_without_lifecycle() {
+        let proxy_only = VALID.replace("launchd_label = \"net.test.alpha\"", "managed = false");
+        let config = Config::from_toml(&proxy_only).unwrap();
+        assert!(config.services().next().unwrap().lifecycle().is_none());
+
+        let explicit = VALID.replace("launchd_label", "managed = true\nlaunchd_label");
+        let config = Config::from_toml(&explicit).unwrap();
+        assert!(config.services().next().unwrap().lifecycle().is_some());
+    }
+
+    #[test]
+    fn rejects_missing_or_conflicting_management() {
+        for replacement in ["", "managed = true"] {
+            assert!(
+                error(&VALID.replace("launchd_label = \"net.test.alpha\"", replacement))
+                    .contains("must set launchd_label")
+            );
+        }
+        for field in [
+            "launchd_label = \"net.test.alpha\"",
+            "idle_timeout_seconds = 42",
+            "can_stop_command = [\"/opt/test/check\"]",
+        ] {
+            let message = error(&VALID.replace(
+                "launchd_label = \"net.test.alpha\"",
+                &format!("managed = false\n{field}"),
+            ));
+            assert!(message.contains("managed = false"), "{message}");
+            assert!(message.contains(field.split(' ').next().unwrap()));
+        }
     }
 
     #[test]

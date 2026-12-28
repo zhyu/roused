@@ -2,7 +2,7 @@ use crate::config::{Config, normalize_request_host};
 use crate::lifecycle::{
     IdleMonitor, RequestAdmission, RequestGate, ServiceLease, ServiceLifecycle, ShutdownCoordinator,
 };
-use crate::wake::{WakeTarget, current_user_id};
+use crate::wake::{WakeTarget, current_user_id, upstream_is_ready};
 use async_trait::async_trait;
 use bytes::Bytes;
 use http::header::{
@@ -14,12 +14,13 @@ use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::prelude::{Error, HttpPeer, InternalError, Result};
 use pingora::proxy::{ProxyHttp, Session};
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 const UNKNOWN_HOST_BODY: &[u8] = b"unknown host\n";
 const SHUTTING_DOWN_BODY: &[u8] = b"gateway shutting down\n";
+const UPSTREAM_UNAVAILABLE_BODY: &[u8] = b"upstream unavailable\n";
 const LOADING_HTML_BODY: &[u8] = include_bytes!("../web/static/loading.html");
 const LOADING_JSON_BODY: &[u8] = b"{\"status\":\"loading\",\"retry_after\":5}\n";
 
@@ -58,6 +59,12 @@ pub struct RequestContext {
 }
 
 struct ServiceRoute {
+    upstream: SocketAddr,
+    /// `None` for a proxy-only service, which Roused never starts or stops.
+    managed: Option<ManagedService>,
+}
+
+struct ManagedService {
     wake: Arc<WakeTarget>,
     lifecycle: Arc<ServiceLifecycle>,
 }
@@ -71,22 +78,24 @@ impl RousedProxy {
         let routes = config
             .services()
             .map(|service| {
-                let wake = WakeTarget::new(
-                    service.upstream(),
-                    service.launchd_label().to_owned(),
-                    user_id,
-                );
-                let lifecycle = ServiceLifecycle::new(
-                    service.launchd_label().to_owned(),
-                    user_id,
-                    Duration::from_secs(service.idle_timeout_seconds()),
-                    service.can_stop_command().map(<[String]>::to_vec),
-                    Arc::clone(&wake),
-                );
-                lifecycles.push(Arc::clone(&lifecycle));
+                let managed = service.lifecycle().map(|config| {
+                    let wake = WakeTarget::new(config.launchd_label().to_owned(), user_id);
+                    let lifecycle = ServiceLifecycle::new(
+                        config.launchd_label().to_owned(),
+                        user_id,
+                        Duration::from_secs(config.idle_timeout_seconds()),
+                        config.can_stop_command().map(<[String]>::to_vec),
+                        Arc::clone(&wake),
+                    );
+                    lifecycles.push(Arc::clone(&lifecycle));
+                    ManagedService { wake, lifecycle }
+                });
                 (
                     service.host().to_owned(),
-                    Arc::new(ServiceRoute { wake, lifecycle }),
+                    Arc::new(ServiceRoute {
+                        upstream: service.upstream(),
+                        managed,
+                    }),
                 )
             })
             .collect();
@@ -158,16 +167,23 @@ impl ProxyHttp for RousedProxy {
             write_unknown_host(session).await?;
             return Ok(true);
         };
-        route.lifecycle.note_request_arrival();
+        if let Some(managed) = &route.managed {
+            managed.lifecycle.note_request_arrival();
+        }
 
-        if route.wake.is_ready().await {
+        if upstream_is_ready(route.upstream).await {
             context.route = Some(route);
             return Ok(false);
         }
 
-        route.wake.request_launch();
-        drop(context.admission.take());
-        write_loading_response(session).await?;
+        if let Some(managed) = &route.managed {
+            managed.wake.request_launch();
+            drop(context.admission.take());
+            write_loading_response(session).await?;
+        } else {
+            drop(context.admission.take());
+            write_upstream_unavailable(session).await?;
+        }
         Ok(true)
     }
 
@@ -185,7 +201,10 @@ impl ProxyHttp for RousedProxy {
                 "service lease acquired more than once",
             ));
         }
-        context.lease = Some(route.lifecycle.acquire());
+        context.lease = route
+            .managed
+            .as_ref()
+            .map(|managed| managed.lifecycle.acquire());
         drop(context.admission.take());
         Ok(true)
     }
@@ -198,7 +217,7 @@ impl ProxyHttp for RousedProxy {
         let upstream = context
             .route
             .as_ref()
-            .map(|route| route.wake.upstream())
+            .map(|route| route.upstream)
             .ok_or_else(|| {
                 Error::explain(InternalError, "route missing after request filtering")
             })?;
@@ -287,6 +306,27 @@ async fn write_unknown_host(session: &mut Session) -> Result<()> {
     session
         .write_response_body(Some(Bytes::from_static(UNKNOWN_HOST_BODY)), true)
         .await
+}
+
+async fn write_upstream_unavailable(session: &mut Session) -> Result<()> {
+    let head = session.req_header().method == Method::HEAD;
+    let mut response = ResponseHeader::build(502, Some(3))?;
+    response.insert_header(CONTENT_TYPE, "text/plain; charset=utf-8")?;
+    response.insert_header(CACHE_CONTROL, "no-store")?;
+    response.insert_header(CONTENT_LENGTH, UPSTREAM_UNAVAILABLE_BODY.len().to_string())?;
+
+    // Do not reuse a connection whose request body was not consumed.
+    session.as_downstream_mut().set_keepalive(None);
+    session
+        .write_response_header(Box::new(response), head)
+        .await?;
+    if head {
+        Ok(())
+    } else {
+        session
+            .write_response_body(Some(Bytes::from_static(UPSTREAM_UNAVAILABLE_BODY)), true)
+            .await
+    }
 }
 
 async fn write_loading_response(session: &mut Session) -> Result<()> {
