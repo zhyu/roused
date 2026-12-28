@@ -7,6 +7,9 @@ on:
   pull_request:
   workflow_dispatch:
   workflow_call:
+    secrets:
+      GETMAC_USAGE_KEY:
+        required: false
 
 permissions:
   contents: read
@@ -19,9 +22,71 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  test:
-    name: Format, lint, and test (macOS arm64)
-    runs-on: macos-latest
+  # Fork pull requests run nothing: the other jobs need this one, and it must not
+  # spend GetMac minutes on them.
+  select:
+    name: Select macOS runner
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      runner: ${{ steps.select.outputs.runner }}
+
+    steps:
+      # GetMac queues jobs instead of failing them once its minutes run out, so
+      # check first. The repository variable MACOS_RUNNER (getmac or github)
+      # overrides the choice.
+      - name: Select runner
+        id: select
+        env:
+          CHOICE: ${{ vars.MACOS_RUNNER }}
+          GETMAC_USAGE_KEY: ${{ secrets.GETMAC_USAGE_KEY }}
+          MIN_MINUTES: "15"
+        run: |
+          runner=macos-latest
+          case "$CHOICE" in
+            getmac)
+              runner=getmac
+              reason="MACOS_RUNNER is set to getmac"
+              ;;
+            github)
+              reason="MACOS_RUNNER is set to github"
+              ;;
+            "" | auto)
+              if [ -z "$GETMAC_USAGE_KEY" ]; then
+                reason="GETMAC_USAGE_KEY is not set"
+              else
+                usage="$(mktemp)"
+                status="$(printf 'Authorization: Bearer %s' "$GETMAC_USAGE_KEY" |
+                  curl --silent --max-time 10 --retry 2 --header @- --output "$usage" \
+                    --write-out '%{http_code}' https://usage.getmac.io/v1/usage)" || true
+                if [ "$status" != 200 ]; then
+                  reason="the GetMac usage request failed with HTTP status $status"
+                elif ! left="$(jq -e '.instance_minutes_limit - .instance_minutes_used | floor' "$usage")"; then
+                  reason="the GetMac usage response has no minute counts"
+                else
+                  reason="GetMac has $left minutes left and a run needs $MIN_MINUTES"
+                  if [ "$left" -ge "$MIN_MINUTES" ]; then
+                    runner=getmac
+                  fi
+                fi
+              fi
+              ;;
+            *)
+              reason="MACOS_RUNNER has the unknown value '$CHOICE'"
+              ;;
+          esac
+          echo "runner=$runner" >> "$GITHUB_OUTPUT"
+          echo "Using $runner: $reason." | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # Runs before the macOS tests so a formatting or lint error costs no Mac time.
+  lint:
+    name: Format and lint (Linux)
+    needs: select
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Check out repository
@@ -32,6 +97,61 @@ jobs:
           rustup update stable
           rustup default stable
           rustup component add rustfmt clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Cache Cargo data
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: lint-${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            lint-${{ runner.os }}-cargo-
+
+      - name: Run Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+  test:
+    name: Test (macOS arm64)
+    needs:
+      - select
+      - lint
+    runs-on: ${{ needs.select.outputs.runner }}
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      # The integration tests need the current user's GUI launchd domain, and the
+      # LaunchDaemon test also needs passwordless sudo.
+      - name: Report runner environment
+        run: |
+          sw_vers
+          echo "machine: $(uname -m), $(sysctl -n machdep.cpu.brand_string)"
+          echo "user: $(id -un) ($(id -u))"
+          echo "launchd session: $(launchctl managername)"
+          if launchctl print "gui/$(id -u)" >/dev/null 2>&1; then
+            echo "GUI launchd domain: available"
+          else
+            echo "::warning::GUI launchd domain: not available"
+          fi
+          if sudo -n true 2>/dev/null; then
+            echo "passwordless sudo: available"
+          else
+            echo "::warning::passwordless sudo: not available"
+          fi
+
+      - name: Install Rust toolchain
+        run: |
+          rustup update stable
+          rustup default stable
 
       - name: Verify CMake
         run: cmake --version
@@ -45,15 +165,10 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          # GetMac and GitHub runners use different paths, so keep their caches apart.
+          key: test-${{ needs.select.outputs.runner }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Run Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
+            test-${{ needs.select.outputs.runner }}-cargo-
 
       - name: Run tests
         run: cargo test --locked --all-targets
