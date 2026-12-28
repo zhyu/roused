@@ -529,7 +529,7 @@ impl ServiceLifecycle {
                             Some(child) => finish_command(child, &spec).await,
                             None => CommandOutcome::NotExecuted,
                         };
-                        outcome.log(action, name);
+                        outcome.log(module_path!(), action, name);
                         self.confirm_stop(&outcome, deadline).await;
                     }
                     StopStart::Obsolete => {

@@ -91,7 +91,7 @@ impl Launcher for CommandLauncher {
             );
             let outcome = run_command(&control.start_spec()).await;
             target.launch_finished_at(Instant::now(), control.cooldown_after_start(&outcome));
-            outcome.log(control.start_action(), control.name());
+            outcome.log(module_path!(), control.start_action(), control.name());
         });
     }
 }

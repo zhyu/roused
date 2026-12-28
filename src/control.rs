@@ -113,15 +113,20 @@ impl ServiceControl {
 }
 
 impl CommandOutcome {
-    /// Logs the result without the command's arguments, which may be private.
-    pub(crate) fn log(&self, action: &str, service: &str) {
+    /// Logs the result under the caller's module, without the command's
+    /// arguments, which may be private.
+    pub(crate) fn log(&self, target: &str, action: &str, service: &str) {
         let subject = format!("for configured service {service}");
         match self {
-            Self::Succeeded => log::info!("{action} completed {subject}"),
-            Self::NotExecuted => log::warn!("{action} failed {subject} (could not be executed)"),
-            Self::Failed(Some(status)) => log::warn!("{action} failed {subject} ({status})"),
-            Self::Failed(None) => log::warn!("{action} failed {subject}"),
-            Self::TimedOut => log::warn!("{action} timed out {subject}"),
+            Self::Succeeded => log::info!(target: target, "{action} completed {subject}"),
+            Self::NotExecuted => {
+                log::warn!(target: target, "{action} failed {subject} (could not be executed)")
+            }
+            Self::Failed(Some(status)) => {
+                log::warn!(target: target, "{action} failed {subject} ({status})")
+            }
+            Self::Failed(None) => log::warn!(target: target, "{action} failed {subject}"),
+            Self::TimedOut => log::warn!(target: target, "{action} timed out {subject}"),
         }
     }
 }
