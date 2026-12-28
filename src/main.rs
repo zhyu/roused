@@ -1,7 +1,7 @@
 mod plain_http;
 
 use async_trait::async_trait;
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use pingora::server::configuration::ServerConf;
 use pingora::server::{RunArgs, Server, ShutdownSignal, ShutdownSignalWatch};
 use pingora::services::background::background_service;
@@ -9,6 +9,7 @@ use pingora::services::listening::Service;
 use plain_http::{PlainHttpApp, TlsHttpApp};
 use roused::config::{Config, TlsConfig};
 use roused::proxy::{GatewayShutdownHandle, RousedProxy};
+use roused::service::{self, DEFAULT_LABEL, InstallOptions};
 use roused::setup::{SetupError, gateway_plist_xml};
 use std::env;
 use std::error::Error;
@@ -127,6 +128,59 @@ enum CliCommand {
         #[arg(long, value_name = "ROUSED")]
         program: Option<PathBuf>,
     },
+
+    /// Manage Roused as a LaunchDaemon that starts before login
+    Service {
+        #[command(subcommand)]
+        command: ServiceCommand,
+    },
+}
+
+#[derive(Debug, Args)]
+struct ServiceLabel {
+    /// launchd label for the Roused gateway
+    #[arg(long, value_name = "LABEL", default_value = DEFAULT_LABEL)]
+    label: String,
+}
+
+#[derive(Debug, Subcommand)]
+enum ServiceCommand {
+    /// Install and start the LaunchDaemon (requires sudo)
+    Install {
+        #[command(flatten)]
+        label: ServiceLabel,
+
+        /// Absolute path to the Roused configuration
+        #[arg(long, value_name = "CONFIG.TOML")]
+        config: PathBuf,
+
+        /// Non-root user that runs the gateway; defaults to the user who ran sudo
+        #[arg(long, value_name = "USER")]
+        user: Option<String>,
+
+        /// Existing absolute log directory; defaults to the user's Library/Logs
+        #[arg(long, value_name = "DIRECTORY")]
+        log_dir: Option<PathBuf>,
+
+        /// Absolute Roused executable path; defaults to this executable
+        #[arg(long, value_name = "ROUSED")]
+        program: Option<PathBuf>,
+    },
+
+    /// Stop and remove the LaunchDaemon (requires sudo)
+    Uninstall(ServiceLabel),
+
+    /// Load an installed LaunchDaemon (requires sudo)
+    Start(ServiceLabel),
+
+    /// Unload the LaunchDaemon until the next start or boot (requires sudo)
+    Stop(ServiceLabel),
+
+    /// Validate the configuration, then restart the gateway
+    Restart(ServiceLabel),
+
+    /// Show whether the LaunchDaemon is installed and running
+    Status(ServiceLabel),
 }
 
 fn main() -> ExitCode {
@@ -148,7 +202,7 @@ fn main() -> ExitCode {
     };
 
     match run(cli) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(error) => {
             eprintln!("roused: {error}");
             ExitCode::from(2)
@@ -156,8 +210,9 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
+fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
     match (cli.config, cli.command) {
+        (None, Some(CliCommand::Service { command })) => return run_service(command),
         (Some(config), None) => run_gateway(config),
         (None, Some(CliCommand::InitConfig { output })) => init_config(&output),
         (None, Some(CliCommand::CheckConfig { config })) => check_config(&config),
@@ -173,7 +228,36 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         ) => init_gateway_plist(&label, &config, &output, log_dir, program),
         (None, None) => unreachable!("clap requires a configuration path or subcommand"),
         (Some(_), Some(_)) => unreachable!("clap rejects mixed runtime and subcommand arguments"),
+    }?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_service(command: ServiceCommand) -> Result<ExitCode, Box<dyn Error>> {
+    match command {
+        ServiceCommand::Install {
+            label,
+            config,
+            user,
+            log_dir,
+            program,
+        } => service::install(InstallOptions {
+            label: label.label,
+            config,
+            user,
+            log_dir,
+            program,
+        })?,
+        ServiceCommand::Uninstall(label) => service::uninstall(&label.label)?,
+        ServiceCommand::Start(label) => service::start(&label.label)?,
+        ServiceCommand::Stop(label) => service::stop(&label.label)?,
+        ServiceCommand::Restart(label) => service::restart(&label.label)?,
+        ServiceCommand::Status(label) => {
+            if !service::status(&label.label)? {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
     }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn init_config(output: &Path) -> Result<(), Box<dyn Error>> {
