@@ -4,7 +4,7 @@ Date fixed: 2026-07-18
 
 Optional TLS listener added: 2026-10-21.
 
-Proxy-only services added: 2026-12-28.
+Proxy-only services and start/stop commands added: 2026-12-28.
 
 ## Product contract
 
@@ -75,6 +75,12 @@ can_stop_command = ["/absolute/path/to/aria2-can-stop"]
 host = "always-on.apps.home.arpa"
 upstream = "127.0.0.1:9003"
 managed = false
+
+[[services]]
+host = "desktop.apps.home.arpa"
+upstream = "127.0.0.1:9004"
+start_command = ["/absolute/path/to/cli", "start"]
+stop_command = ["/absolute/path/to/cli", "stop"]
 ```
 
 `can_stop_command` is optional and the idle timeout defaults to 1,800 seconds.
@@ -89,13 +95,15 @@ certificate/key pair.
 Reject unknown keys, duplicate normalized hosts, duplicate labels or
 upstreams, non-loopback upstreams, invalid launchd labels, zero idle timeouts,
 an empty command or non-absolute command executable, and invalid or incomplete
-TLS configuration. One managed service entry represents one host, launchd job,
-and upstream; aliases are not supported.
+TLS configuration. One managed service entry represents one host, launchd job
+or command pair, and upstream; aliases are not supported.
+
+A service uses exactly one of `launchd_label`, `start_command` together with
+`stop_command`, or `managed = false`. Reject an entry with none or a mixture.
 
 `managed = false` declares a proxy-only service. It has no lifecycle: Roused
 never wakes, idles, checks, or stops it, including during gateway shutdown.
-Reject any lifecycle field on such an entry, and reject an entry that has
-neither `launchd_label` nor `managed = false`. Its requests use the same
+Reject any lifecycle field on such an entry. Its requests use the same
 readiness connect and proxy path; while the upstream is unavailable they
 receive `502` with `Cache-Control: no-store` and body `upstream unavailable\n`,
 never the loading response.
@@ -240,6 +248,35 @@ for in-flight work and sends best-effort
 optional external check permit it. The external check is argv executed
 directly, never through a shell; Roused contains no aria2-specific logic.
 
+### Start and stop commands
+
+A service with `start_command` and `stop_command` uses the same readiness,
+lease, idle, `can_stop_command`, and shutdown decisions as a launchd service.
+Only the action differs. Both commands are argv executed directly as the Roused
+user, never through a shell, with standard streams discarded and arguments never
+logged. Each runs in its own process group, because launchd kills the remaining
+members of a job's process group when the gateway exits and the command may
+leave the service behind.
+
+- The start command must hand the service off and exit within 30 seconds, or its
+  process group is killed. A successful command is not repeated for 30 seconds,
+  since it need not be idempotent while the service boots; any other outcome
+  uses the ordinary five-second cooldown.
+- The upstream port, not the exit status, decides whether a stop worked. The
+  stop command and the wait for the port to close share one 10-second limit.
+  Only an exit status of zero is worth waiting on; after any other outcome the
+  port is checked once.
+- From the atomic stop decision until that result, requests receive the loading
+  response and cannot reach or start the service.
+- If the port is still open, the attempt had no effect: the service becomes
+  eligible again after another full idle timeout. This also applies when the
+  stop command cannot be executed. A closed port completes the generation.
+
+The rules below about recording one `launchctl` stop attempt per generation
+apply to launchd services only.
+
+### Gateway shutdown
+
 The gateway treats `SIGTERM` and `SIGINT` as coordinated termination. It closes
 a request-admission gate at the earliest proxy-context boundary, then allows at
 most five seconds for pre-lease admission, in-flight service leases, and wake
@@ -284,14 +321,15 @@ protocol.
 
 The signal watcher requests cleanup and waits for its completion before
 returning `SIGTERM`, `SIGINT`, or `SIGQUIT` to Pingora. That coordination wait
-has a 20-second fail-safe so an internal cleanup defect cannot block gateway
+has a 25-second fail-safe so an internal cleanup defect cannot block gateway
 termination indefinitely. Pingora's subsequent grace period is fixed at one
 second and its final runtime shutdown timeout is zero seconds. Thus normal
 termination takes the actual cleanup duration plus about one second. A request
 or checker timeout ordinarily produces about a six-second exit; the bounded
 five-second drain, five-second checker, five-second launchctl call, and
 one-second timed-out-child cleanup can make the longest legitimate sequential
-service path approach 16 seconds before Pingora teardown. Configured services
+launchd service path approach 16 seconds before Pingora teardown. A stop command's
+10-second limit raises this to 21 seconds. Configured services
 remain concurrent, so their number does not multiply that bound. A request
 that outlives the five-second drain deadline may be interrupted during the
 following Pingora grace period.
@@ -315,7 +353,7 @@ and bootstraps it manually. The MVP never uses root, sudo, a privileged broker,
 ## Explicit non-goals
 
 - containers, Apple container support, direct process supervision, and
-  one-off commands;
+  commands that do not hand a service off and exit;
 - real aria2, removable-volume, TCC, or disk-throttling validation;
 - installing, editing, discovering, or repairing target plists;
 - native HTTP/JSON-RPC stop-check adapters;

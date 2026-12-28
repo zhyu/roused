@@ -37,7 +37,8 @@ brokers, system LaunchDaemons, containers, or direct target-process designs.
 - Use loopback fixtures and uniquely labeled disposable LaunchAgents in tests.
   Never inspect or operate the user's existing services, plists, application
   data, volumes, or privacy settings.
-- Roused consumes already-configured launchd labels. Do not add target plist
+- Roused consumes already-configured launchd labels, or operator-supplied start
+  and stop commands. Do not add target plist
   paths, discovery, installation, inspection, editing, or repair behavior.
 
 ## Implementation invariants
@@ -58,8 +59,8 @@ brokers, system LaunchDaemons, containers, or direct target-process designs.
 - Keep launchd commands in the current-user domain and label-based. Target
   shutdown remains best-effort `SIGTERM`, without PID discovery, drain logic,
   or escalation.
-- Execute `can_stop_command` as direct literal argv, never through a shell, and
-  never log its arguments.
+- Execute `start_command`, `stop_command`, and `can_stop_command` as direct
+  literal argv, never through a shell, and never log their arguments.
 - Keep changes small and readable. Avoid abstractions or options that the task
   does not require.
 

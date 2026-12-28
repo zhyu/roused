@@ -1,3 +1,7 @@
+use crate::control::{
+    CommandOutcome, ServiceControl, finish_command, spawn_command, terminate_timed_out_child,
+    upstream_is_ready,
+};
 use crate::wake::WakeTarget;
 use async_trait::async_trait;
 use pingora::server::ShutdownWatch;
@@ -5,17 +9,16 @@ use pingora::services::background::BackgroundService;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 
-const LAUNCHCTL_PATH: &str = "/bin/launchctl";
 const IDLE_SCAN_INTERVAL: Duration = Duration::from_millis(100);
+const PORT_CLOSE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(20);
 pub(crate) const STOP_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const STOP_CHECK_RETRY: Duration = Duration::from_secs(30);
-pub(crate) const STOP_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) struct RequestGate {
@@ -47,8 +50,7 @@ pub(crate) struct RequestAdmission {
 }
 
 pub(crate) struct ServiceLifecycle {
-    launchd_label: String,
-    user_id: u32,
+    control: Arc<ServiceControl>,
     idle_timeout: Duration,
     can_stop_command: Option<Vec<String>>,
     wake_target: Arc<WakeTarget>,
@@ -62,6 +64,8 @@ struct LifecycleState {
     idle_since: Instant,
     generation: u64,
     attempt_in_progress: bool,
+    /// A stop command is running or its port has not closed yet.
+    stopping: bool,
     last_check_finished: Option<Instant>,
     stop_attempted_generation: Option<u64>,
 }
@@ -112,20 +116,6 @@ struct StopCheckSpec {
     program: String,
     arguments: Vec<String>,
     timeout: Duration,
-}
-
-#[derive(Debug, Eq, PartialEq)]
-struct StopCommandSpec {
-    program: &'static str,
-    arguments: [String; 3],
-    timeout: Duration,
-}
-
-#[derive(Debug, Eq, PartialEq)]
-enum StopCommandOutcome {
-    Succeeded,
-    Failed,
-    TimedOut,
 }
 
 enum StopStart<T> {
@@ -273,15 +263,13 @@ impl Drop for RequestAdmission {
 
 impl ServiceLifecycle {
     pub(crate) fn new(
-        launchd_label: String,
-        user_id: u32,
+        control: Arc<ServiceControl>,
         idle_timeout: Duration,
         can_stop_command: Option<Vec<String>>,
         wake_target: Arc<WakeTarget>,
     ) -> Arc<Self> {
         Self::new_at(
-            launchd_label,
-            user_id,
+            control,
             idle_timeout,
             can_stop_command,
             wake_target,
@@ -290,16 +278,14 @@ impl ServiceLifecycle {
     }
 
     fn new_at(
-        launchd_label: String,
-        user_id: u32,
+        control: Arc<ServiceControl>,
         idle_timeout: Duration,
         can_stop_command: Option<Vec<String>>,
         wake_target: Arc<WakeTarget>,
         now: Instant,
     ) -> Arc<Self> {
         Arc::new(Self {
-            launchd_label,
-            user_id,
+            control,
             idle_timeout,
             can_stop_command,
             wake_target,
@@ -309,6 +295,7 @@ impl ServiceLifecycle {
                 idle_since: now,
                 generation: 0,
                 attempt_in_progress: false,
+                stopping: false,
                 last_check_finished: None,
                 stop_attempted_generation: None,
             }),
@@ -446,6 +433,7 @@ impl ServiceLifecycle {
             // lock, matching the request path's lifecycle-then-wake ordering.
             self.wake_target.allow_launch_after_stop();
             state.stop_attempted_generation = Some(state.generation);
+            state.stopping = self.control.stop_confirmation().is_some();
             StopStart::Started(child)
         } else {
             state.attempt_in_progress = false;
@@ -457,6 +445,24 @@ impl ServiceLifecycle {
     fn finish_started_stop_command(&self) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state.attempt_in_progress = false;
+        state.stopping = false;
+    }
+
+    /// Leaves the service eligible for another attempt after a full idle
+    /// timeout, because its port shows that the stop had no effect.
+    fn finish_ineffective_stop_command_at(&self, now: Instant) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.attempt_in_progress = false;
+        state.stopping = false;
+        state.stop_attempted_generation = None;
+        state.idle_since = now;
+    }
+
+    /// Requests must neither reach nor start a service that a stop command is
+    /// still taking down.
+    pub(crate) fn is_stopping(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.stopping
     }
 
     fn stop_check_spec(command: Vec<String>, check_timeout: Duration) -> StopCheckSpec {
@@ -470,19 +476,33 @@ impl ServiceLifecycle {
         }
     }
 
-    fn stop_command_spec(&self) -> StopCommandSpec {
-        StopCommandSpec {
-            program: LAUNCHCTL_PATH,
-            arguments: [
-                "kill".to_owned(),
-                "SIGTERM".to_owned(),
-                format!("gui/{}/{}", self.user_id, self.launchd_label),
-            ],
-            timeout: STOP_COMMAND_TIMEOUT,
+    async fn confirm_stop(&self, outcome: &CommandOutcome, deadline: Instant) {
+        let Some(upstream) = self.control.stop_confirmation() else {
+            self.finish_started_stop_command();
+            return;
+        };
+        while upstream_is_ready(upstream).await {
+            // Only a successful command may still be stopping the service.
+            if *outcome != CommandOutcome::Succeeded || Instant::now() >= deadline {
+                self.finish_ineffective_stop_command_at(Instant::now());
+                log::warn!(
+                    "configured service {} is still listening after its stop command",
+                    self.control.name()
+                );
+                return;
+            }
+            sleep(PORT_CLOSE_POLL_INTERVAL).await;
         }
+        self.finish_started_stop_command();
+        log::info!(
+            "configured service {} is no longer listening",
+            self.control.name()
+        );
     }
 
     async fn run_stop_attempt(self: Arc<Self>, attempt: StopAttempt) {
+        let action = self.control.stop_action();
+        let name = self.control.name();
         let outcome = match attempt.can_stop_command.clone() {
             Some(command) => {
                 run_stop_check(Self::stop_check_spec(command, STOP_CHECK_TIMEOUT)).await
@@ -492,62 +512,45 @@ impl ServiceLifecycle {
 
         match outcome {
             StopCheckOutcome::Allowed => {
-                let spec = self.stop_command_spec();
+                let spec = self.control.stop_spec();
+                // The deadline also covers waiting for the port to close.
+                let deadline = Instant::now() + spec.timeout;
                 match self.start_allowed_attempt_at(&attempt, Instant::now(), || {
-                    start_stop_command(&spec)
+                    match spawn_command(&spec) {
+                        Some(child) => Some(Some(child)),
+                        // An operator command that cannot run is settled by the
+                        // port like any other failure.
+                        None => self.control.stop_confirmation().map(|_| None),
+                    }
                 }) {
                     StopStart::Started(child) => {
-                        log::info!(
-                            "launchctl stop started for configured service {}",
-                            self.launchd_label
-                        );
-                        let outcome = finish_stop_command(child, spec.timeout).await;
-                        self.finish_started_stop_command();
-                        match outcome {
-                            StopCommandOutcome::Succeeded => log::info!(
-                                "launchctl stop completed for configured service {}",
-                                self.launchd_label
-                            ),
-                            StopCommandOutcome::Failed => log::warn!(
-                                "launchctl stop failed for configured service {}",
-                                self.launchd_label
-                            ),
-                            StopCommandOutcome::TimedOut => log::warn!(
-                                "launchctl stop timed out for configured service {}",
-                                self.launchd_label
-                            ),
-                        }
+                        log::info!("{action} started for configured service {name}");
+                        let outcome = match child {
+                            Some(child) => finish_command(child, &spec).await,
+                            None => CommandOutcome::NotExecuted,
+                        };
+                        outcome.log(action, name);
+                        self.confirm_stop(&outcome, deadline).await;
                     }
-                    StopStart::Obsolete => log::info!(
-                        "obsolete stop decision discarded for configured service {}",
-                        self.launchd_label
-                    ),
-                    StopStart::Failed => log::warn!(
-                        "launchctl stop failed to start for configured service {}",
-                        self.launchd_label
-                    ),
+                    StopStart::Obsolete => {
+                        log::info!("obsolete stop decision discarded for configured service {name}")
+                    }
+                    StopStart::Failed => {
+                        log::warn!("{action} failed to start for configured service {name}")
+                    }
                 }
             }
             StopCheckOutcome::Vetoed => {
                 self.finish_vetoed_attempt_at(&attempt, Instant::now());
-                log::info!(
-                    "stop check vetoed shutdown for configured service {}",
-                    self.launchd_label
-                );
+                log::info!("stop check vetoed shutdown for configured service {}", name);
             }
             StopCheckOutcome::Failed => {
                 self.finish_vetoed_attempt_at(&attempt, Instant::now());
-                log::warn!(
-                    "stop check failed for configured service {}",
-                    self.launchd_label
-                );
+                log::warn!("stop check failed for configured service {}", name);
             }
             StopCheckOutcome::TimedOut => {
                 self.finish_vetoed_attempt_at(&attempt, Instant::now());
-                log::warn!(
-                    "stop check timed out for configured service {}",
-                    self.launchd_label
-                );
+                log::warn!("stop check timed out for configured service {}", name);
             }
         }
     }
@@ -610,11 +613,11 @@ impl IdleMonitor {
                     }
                     ShutdownPreparation::ExistingAttempt => log::info!(
                         "gateway shutdown cleanup is awaiting an existing stop attempt for configured service {}",
-                        service.launchd_label
+                        service.control.name()
                     ),
                     ShutdownPreparation::AlreadySignalled => log::info!(
                         "gateway shutdown cleanup did not duplicate an accepted stop for configured service {}",
-                        service.launchd_label
+                        service.control.name()
                     ),
                 }
             }
@@ -666,14 +669,14 @@ async fn cleanup_service_at_shutdown(service: Arc<ServiceLifecycle>, deadline: I
             ShutdownAttempt::AlreadySignalled => {
                 log::info!(
                     "gateway shutdown cleanup did not duplicate an accepted stop for configured service {}",
-                    service.launchd_label
+                    service.control.name()
                 );
                 return;
             }
             ShutdownAttempt::Busy if Instant::now() >= deadline => {
                 log::warn!(
                     "gateway shutdown cleanup left configured service {} running because it did not drain in time",
-                    service.launchd_label
+                    service.control.name()
                 );
                 return;
             }
@@ -705,34 +708,6 @@ async fn run_stop_check(spec: StopCheckSpec) -> StopCheckOutcome {
     }
 }
 
-fn start_stop_command(spec: &StopCommandSpec) -> Option<Child> {
-    let mut command = Command::new(spec.program);
-    command
-        .args(&spec.arguments)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-
-    command.spawn().ok()
-}
-
-async fn finish_stop_command(mut child: Child, command_timeout: Duration) -> StopCommandOutcome {
-    match timeout(command_timeout, child.wait()).await {
-        Ok(Ok(status)) if status.success() => StopCommandOutcome::Succeeded,
-        Ok(_) => StopCommandOutcome::Failed,
-        Err(_) => {
-            terminate_timed_out_child(&mut child).await;
-            StopCommandOutcome::TimedOut
-        }
-    }
-}
-
-async fn terminate_timed_out_child(child: &mut Child) {
-    let _ = child.start_kill();
-    let _ = timeout(Duration::from_secs(1), child.wait()).await;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -745,15 +720,21 @@ mod tests {
         fn start(&self, _target: Arc<WakeTarget>) {}
     }
 
+    fn control(label: &str) -> Arc<ServiceControl> {
+        Arc::new(ServiceControl::Launchd {
+            label: label.to_owned(),
+            user_id: 501,
+        })
+    }
+
     fn lifecycle_at(
         now: Instant,
         idle_timeout: Duration,
         command: Option<Vec<String>>,
     ) -> Arc<ServiceLifecycle> {
-        let wake_target = WakeTarget::new("net.test.lifecycle".to_owned(), 501);
+        let wake_target = WakeTarget::new(control("net.test.lifecycle"));
         ServiceLifecycle::new_at(
-            "net.test.lifecycle".to_owned(),
-            501,
+            control("net.test.lifecycle"),
             idle_timeout,
             command,
             wake_target,
@@ -841,25 +822,13 @@ mod tests {
     }
 
     #[test]
-    fn no_checker_allows_idle_stop_and_command_is_fixed() {
+    fn no_checker_allows_one_idle_stop() {
         let start = Instant::now();
         let lifecycle = lifecycle_at(start, Duration::from_secs(1), None);
         let attempt = lifecycle
             .begin_stop_attempt_at(start + Duration::from_secs(1))
             .unwrap();
         assert!(attempt.can_stop_command.is_none());
-        assert_eq!(
-            lifecycle.stop_command_spec(),
-            StopCommandSpec {
-                program: "/bin/launchctl",
-                arguments: [
-                    "kill".to_owned(),
-                    "SIGTERM".to_owned(),
-                    "gui/501/net.test.lifecycle".to_owned(),
-                ],
-                timeout: Duration::from_secs(5),
-            }
-        );
         let outcome =
             lifecycle
                 .start_allowed_attempt_at(&attempt, start + Duration::from_secs(1), || Some(()));
@@ -965,13 +934,11 @@ mod tests {
     fn idle_and_shutdown_stop_attempts_wait_for_an_in_progress_wake() {
         let start = Instant::now();
         let wake_target = WakeTarget::with_launcher(
-            "net.test.lifecycle.waking".to_owned(),
-            501,
+            control("net.test.lifecycle.waking"),
             Arc::new(PendingLauncher),
         );
         let lifecycle = ServiceLifecycle::new_at(
-            "net.test.lifecycle.waking".to_owned(),
-            501,
+            control("net.test.lifecycle.waking"),
             Duration::from_secs(1),
             None,
             Arc::clone(&wake_target),
@@ -1054,20 +1021,73 @@ mod tests {
         assert_eq!(timed_out, StopCheckOutcome::TimedOut);
     }
 
+    fn command_lifecycle_at(
+        now: Instant,
+        upstream: std::net::SocketAddr,
+        stop: &[&str],
+    ) -> Arc<ServiceLifecycle> {
+        let control = Arc::new(ServiceControl::Commands {
+            host: "command.apps.test".to_owned(),
+            upstream,
+            start: vec!["/usr/bin/true".to_owned()],
+            stop: stop.iter().map(|&value| value.to_owned()).collect(),
+        });
+        let wake_target = WakeTarget::new(Arc::clone(&control));
+        ServiceLifecycle::new_at(control, Duration::from_secs(60), None, wake_target, now)
+    }
+
     #[tokio::test]
-    async fn stop_command_timeout_terminates_the_child_promptly() {
-        let mut command = Command::new("/bin/sleep");
-        command.arg("10").kill_on_drop(true);
-        let child = command.spawn().expect("spawn sleeping stop command");
-        let started = Instant::now();
+    async fn ineffective_stop_command_is_retried_after_a_full_idle_timeout() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let start = Instant::now();
+        for stop in ["/usr/bin/false", "/path/that/does/not/exist"] {
+            let lifecycle = command_lifecycle_at(start, listener.local_addr().unwrap(), &[stop]);
+            let ShutdownAttempt::Ready(attempt) = lifecycle.begin_shutdown_attempt() else {
+                panic!("idle command service was not eligible for a stop");
+            };
+            Arc::clone(&lifecycle).run_stop_attempt(attempt).await;
 
-        let outcome = finish_stop_command(child, Duration::from_millis(20)).await;
+            assert!(!lifecycle.is_stopping());
+            assert!(
+                lifecycle
+                    .begin_stop_attempt_at(Instant::now() + Duration::from_secs(59))
+                    .is_none()
+            );
+            assert!(
+                lifecycle
+                    .begin_stop_attempt_at(Instant::now() + Duration::from_secs(61))
+                    .is_some()
+            );
+        }
+    }
 
-        assert_eq!(outcome, StopCommandOutcome::TimedOut);
+    #[tokio::test]
+    async fn stop_command_holds_the_stopping_state_until_the_port_closes() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let lifecycle = command_lifecycle_at(
+            Instant::now(),
+            listener.local_addr().unwrap(),
+            &["/usr/bin/true"],
+        );
+        let ShutdownAttempt::Ready(attempt) = lifecycle.begin_shutdown_attempt() else {
+            panic!("idle command service was not eligible for a stop");
+        };
+        let stop = tokio::spawn(Arc::clone(&lifecycle).run_stop_attempt(attempt));
+        sleep(Duration::from_millis(500)).await;
+        assert!(lifecycle.is_stopping());
+        assert!(!stop.is_finished());
+
+        drop(listener);
+        timeout(Duration::from_secs(2), stop)
+            .await
+            .expect("stop did not finish after the port closed")
+            .unwrap();
+        assert!(!lifecycle.is_stopping());
         assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "timed-out stop command cleanup took {:?}",
-            started.elapsed()
+            lifecycle
+                .begin_stop_attempt_at(Instant::now() + Duration::from_secs(3_600))
+                .is_none(),
+            "a confirmed stop was repeated without new activity"
         );
     }
 }
