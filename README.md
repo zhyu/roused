@@ -347,6 +347,10 @@ other cold request receives JSON. Both responses are `503`, carry
 `Retry-After: 5` and `Cache-Control: no-store`, and close the downstream
 connection. The cold request body is neither buffered nor replayed.
 
+The loading page reloads itself every second, so it opens the service soon after
+the upstream port does. Each reload is an ordinary request subject to the same
+deduplication and cooldown, and closing the page ends the attempts.
+
 ## Idle and stop behavior
 
 Only a request that reaches a ready upstream holds a service lease. The lease

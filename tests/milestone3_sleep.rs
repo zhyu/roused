@@ -793,18 +793,27 @@ fn cold_wake_immediately_before_shutdown_is_cleaned_up() {
     target.bootstrap();
     assert!(target.job_pid().is_none(), "RunAtLoad=false target started");
 
+    // Shutdown stops the target as soon as kickstart returns, which can be before
+    // the fixture is able to record SIGTERM. Hold the stop check until it can.
+    let check_log = target.directory.path().join("cold-wake-check.log");
+    let release = target.directory.path().join("release-cold-wake-check");
+    let environment = checker_environment("blocked", &check_log, None, Some(&release));
+    let checker = checker_command();
     let upstream = target.address;
     let label = target.label.clone();
-    let mut proxy = ProxyProcess::spawn_with_stderr_capture(move |listen| {
-        service_configuration(
-            listen,
-            "sleep.apps.test",
-            upstream,
-            &label,
-            LONG_IDLE_SECONDS,
-            None,
-        )
-    });
+    let mut proxy = ProxyProcess::spawn_with_stderr_capture_and_environment(
+        move |listen| {
+            service_configuration(
+                listen,
+                "sleep.apps.test",
+                upstream,
+                &label,
+                LONG_IDLE_SECONDS,
+                Some(&checker),
+            )
+        },
+        environment,
+    );
 
     assert_eq!(
         request_ok(proxy.address(), "/cold-before-shutdown").status,
@@ -812,6 +821,7 @@ fn cold_wake_immediately_before_shutdown_is_cleaned_up() {
     );
     proxy.send_signal(libc::SIGTERM);
     wait_for_file_lines(&target.start_log, 1, WAIT_TIMEOUT);
+    fs::write(&release, b"release\n").expect("release cold-wake check");
     wait_for_file_lines(&target.signal_log, 1, WAIT_TIMEOUT);
     assert_eq!(file_lines(&target.start_log), ["started"]);
     assert_eq!(file_lines(&target.signal_log), ["SIGTERM"]);
