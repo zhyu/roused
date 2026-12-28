@@ -6,6 +6,8 @@ Optional TLS listener added: 2026-10-21.
 
 Proxy-only services and start/stop commands added: 2026-12-28.
 
+Optional same-origin `Origin` rewrite added: 2026-12-28.
+
 ## Product contract
 
 Roused is an HTTP-aware activation proxy for native services on one macOS home
@@ -216,6 +218,16 @@ On a TLS listener, synthesize:
 On the plain listener, do not synthesize those fields. In particular, never
 claim `https` for a plaintext connection. Do not synthesize `Forwarded` or
 `X-Forwarded-Prefix`.
+
+### Origin
+
+`Origin` is end-to-end and forwarded unchanged by default. A service may set
+`rewrite_https_origin = true` when its upstream accepts only its own plaintext
+origin. Then, on the TLS listener only, a single `Origin` field that equals
+`https://` plus the request's `Host`, compared case-insensitively, is sent with
+the `http` scheme. Forward every other value unchanged, including foreign
+origins, `null`, and repeated fields: the rewrite must never make a cross-origin
+request look same-origin. The option is independent of lifecycle management.
 
 The gateway has no authentication layer of its own. Basic, Bearer, cookie, and
 body-token authentication belong to the upstream and must pass through. Never

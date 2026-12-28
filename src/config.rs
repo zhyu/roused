@@ -34,6 +34,8 @@ struct RawService {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     managed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    rewrite_https_origin: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     launchd_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     start_command: Option<Vec<String>>,
@@ -63,6 +65,7 @@ pub struct TlsConfig {
 pub struct ServiceConfig {
     host: String,
     upstream: SocketAddr,
+    rewrite_https_origin: bool,
     lifecycle: Option<LifecycleConfig>,
 }
 
@@ -96,6 +99,7 @@ impl Config {
                     host: "first-service.apps.home.arpa".into(),
                     upstream: "127.0.0.1:9001".into(),
                     managed: None,
+                    rewrite_https_origin: None,
                     launchd_label: Some("net.example.first-service".into()),
                     start_command: None,
                     stop_command: None,
@@ -106,6 +110,7 @@ impl Config {
                     host: "second-service.apps.home.arpa".into(),
                     upstream: "127.0.0.1:9002".into(),
                     managed: None,
+                    rewrite_https_origin: None,
                     launchd_label: Some("net.example.second-service".into()),
                     start_command: None,
                     stop_command: None,
@@ -195,6 +200,7 @@ impl Config {
                 )));
             }
 
+            let rewrite_https_origin = raw_service.rewrite_https_origin.unwrap_or(false);
             let lifecycle = parse_lifecycle(raw_service, service_number)?;
 
             if services.contains_key(&host) {
@@ -223,6 +229,7 @@ impl Config {
                 ServiceConfig {
                     host,
                     upstream,
+                    rewrite_https_origin,
                     lifecycle,
                 },
             );
@@ -274,6 +281,11 @@ impl ServiceConfig {
 
     pub fn upstream(&self) -> SocketAddr {
         self.upstream
+    }
+
+    /// Whether a same-origin `https` `Origin` is sent upstream as `http`.
+    pub fn rewrite_https_origin(&self) -> bool {
+        self.rewrite_https_origin
     }
 
     /// Returns `None` for a proxy-only service (`managed = false`).
@@ -664,6 +676,21 @@ launchd_label = "net.test.alpha"
         ] {
             let message = error(&VALID.replace(label, &replacement));
             assert!(message.contains(expected), "{message}");
+        }
+    }
+
+    #[test]
+    fn origin_rewrite_is_opt_in_and_independent_of_management() {
+        let config = Config::from_toml(VALID).unwrap();
+        assert!(!config.services().next().unwrap().rewrite_https_origin());
+
+        for management in ["launchd_label = \"net.test.alpha\"", "managed = false"] {
+            let config = Config::from_toml(&VALID.replace(
+                "launchd_label = \"net.test.alpha\"",
+                &format!("{management}\nrewrite_https_origin = true"),
+            ))
+            .unwrap();
+            assert!(config.services().next().unwrap().rewrite_https_origin());
         }
     }
 
