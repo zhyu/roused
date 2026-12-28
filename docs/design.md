@@ -43,8 +43,8 @@ Pingora also passed the local SSE experiment, but an upstream macOS SSE report
 remains open; SSE is therefore not supported or investigated by this MVP.
 
 The gateway exposes configurable HTTP/1.1 from an unprivileged process, run as
-either a LaunchDaemon with `UserName` or a current-user LaunchAgent. A port below 1024 is accepted only on a wildcard address, which
-macOS permits without root; binding a specific interface still requires root
+a LaunchDaemon with `UserName`. A port below 1024 is accepted only on a
+wildcard address, which macOS permits without root; binding a specific interface still requires root
 and is rejected before listening. TLS termination is
 optional and uses one operator-supplied certificate/key pair loaded at startup;
 Roused has no ACME client, certificate management, SNI certificate selection,
@@ -120,7 +120,7 @@ milestones.
 
 The runtime interface remains the positional invocation
 `roused <config.toml>`. There is no required `run` subcommand. Roused also owns
-three setup commands and the `service` group described in the next section:
+two setup commands and the `service` group described in the next section:
 
 - `roused init-config OUTPUT` deterministically constructs starter
   values through the schema-bearing Rust configuration types and serializes
@@ -131,50 +131,18 @@ three setup commands and the `service` group described in the next section:
 - `roused check-config CONFIG` reads and validates through exactly the
   same parser and semantic validation as runtime startup. It does not bind a
   listener, start Pingora, inspect launchd, or otherwise change system state.
-- `roused init-gateway-plist --label LABEL --config CONFIG --output OUTPUT
-  [--log-dir DIRECTORY] [--program PROGRAM]`
-  generates the gateway LaunchAgent described below. The label, configuration
-  path, and output path are required; the log directory and program path are
-  optional.
+- `roused service` manages the gateway LaunchDaemon described below.
 
-Both generators create only a new output and refuse to overwrite an existing
-file. The configuration generator prints a concise next step. Configuration
-checking prints a concise confirmation on success. Missing files, malformed or
-semantically invalid configuration, and argument errors produce a useful
-`roused: ...` diagnostic and exit with status 2. Each command provides concise
-usage through `--help`.
-
-For gateway plist generation, `--config`, `--output`, and an explicit
-`--log-dir` or `--program` must be lexically absolute. When `--log-dir` is
-omitted, Roused reads `HOME` from its command environment and selects
-`$HOME/Library/Logs`. An unavailable or non-absolute `HOME`, or a missing or
-non-directory default, produces a useful diagnostic, and the operator may
-select another existing directory explicitly. The selected log directory must
-exist and be a directory. Explicit program-path spelling is preserved so an
-operator can deliberately select a stable executable symlink. When `--program`
-is omitted, Roused derives an absolute path from its current executable. The
-configuration is validated through the normal loader before the output is
-created.
-
-The plist is generated as structured, correctly escaped XML and contains the
-selected validated launchd `Label`, `ProgramArguments` consisting of the
-absolute program path followed by the absolute configuration path,
-`StandardOutPath` set to `<log-dir>/<label>.stdout.log`, `StandardErrorPath`
-set to `<log-dir>/<label>.stderr.log`, `RunAtLoad=true`, and `KeepAlive=true`.
-Label-derived names prevent separately labeled gateway instances from sharing
-logs. This generator is the single source of truth for the Roused gateway
-plist; setup does not depend on a static packaged copy. Generation creates
-only the plist: it does not create log directories or files, probe directory
-writability, rotate or cap logs, install or bootstrap the plist, invoke
-`launchctl`, or generate, inspect, edit, or repair any target-service plist.
-Launchd creates missing log files when it starts the job, so the selected
-directory must be writable before bootstrapping.
+`init-config` creates only a new output and refuses to overwrite an existing
+file. It prints a concise next step. Configuration checking prints a concise
+confirmation on success. Missing files, malformed or semantically invalid
+configuration, and argument errors produce a useful `roused: ...` diagnostic
+and exit with status 2. Each command provides concise usage through `--help`.
 
 ## Gateway LaunchDaemon contract
 
-A LaunchAgent in `gui/$UID` cannot run until its user logs in at the GUI.
-`roused service` therefore manages the gateway as a LaunchDaemon, which starts
-at boot once the data volume is unlocked:
+`roused service` manages the gateway as a LaunchDaemon, which starts at boot
+once the data volume is unlocked, before any GUI login:
 
 - `install --config CONFIG [--user USER] [--log-dir DIRECTORY] [--program PROGRAM]`
 - `uninstall`, `start`, `stop`, `restart`, and `status`
@@ -185,8 +153,23 @@ Every command accepts `--label` and defaults to `io.github.zhyu.roused`.
 
 The daemon always runs as a regular user. `--user` defaults to `SUDO_USER`, and
 root is rejected: the configuration and executable are user-writable, so a root
-gateway would give that user's processes root. The plist is the gateway plist
-plus `UserName` and an explicit `HOME`, owned by root with mode 0644.
+gateway would give that user's processes root. The plist is owned by root with
+mode 0644.
+
+`--config` and an explicit `--log-dir` or `--program` must be lexically
+absolute. `--log-dir` defaults to the target user's `Library/Logs` and must
+exist and be a directory. Explicit program-path spelling is preserved so an
+operator can deliberately select a stable executable symlink; `--program`
+defaults to the current executable.
+
+The plist is generated as structured, correctly escaped XML and contains the
+validated `Label`, `ProgramArguments` consisting of the absolute program path
+followed by the absolute configuration path, `StandardOutPath` set to
+`<log-dir>/<label>.stdout.log`, `StandardErrorPath` set to
+`<log-dir>/<label>.stderr.log`, `RunAtLoad=true`, `KeepAlive=true`,
+`ExitTimeOut=30`, `UserName`, and an explicit `HOME`. Label-derived names prevent
+separately labeled gateway instances from sharing logs. Setup does not depend on
+a static packaged plist, create log directories, or rotate or cap logs.
 
 `install` validates the configuration by running the selected program as the
 target user. It refuses versioned Homebrew `Cellar` paths, an existing daemon,
@@ -385,8 +368,8 @@ that outlives the five-second drain deadline may be interrupted during the
 following Pingora grace period.
 
 Pingora's `SIGQUIT` path adds its fixed five-second graceful-upgrade delay after
-Roused cleanup and before the one-second grace period. Generated gateway plists
-set integer `ExitTimeOut=30` as a launchd safety ceiling for these bounded
+Roused cleanup and before the one-second grace period. The gateway plist
+sets integer `ExitTimeOut=30` as a launchd safety ceiling for these bounded
 paths; it does not delay an earlier exit. A crash, `SIGKILL`, or another
 unhandled terminating signal cannot perform cleanup. A replacement gateway
 creates fresh lifecycle state for all configured labels and therefore adopts a
@@ -395,10 +378,8 @@ new timeout. A deliberate restart is stop-then-start: the old gateway cannot
 distinguish it from permanent stop, cleans quiescent targets, and the
 replacement does not eagerly wake them.
 
-Both gateway plists set `RunAtLoad=true`, `KeepAlive=true`, and `ExitTimeOut=30`.
-`init-gateway-plist` defines a current-user LaunchAgent that the operator lints
-and bootstraps manually; `service install` defines and loads the LaunchDaemon.
-Neither gateway runs as root or uses sudo or a privileged broker.
+The gateway plist sets `RunAtLoad=true`, `KeepAlive=true`, and `ExitTimeOut=30`.
+The gateway does not run as root or use sudo or a privileged broker.
 
 ## Explicit non-goals
 

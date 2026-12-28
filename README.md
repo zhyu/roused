@@ -36,7 +36,7 @@ logging the raw ClientHello. Use the optional `[tls]` listener for HTTPS.
 ## Requirements and security warning
 
 - macOS; waking a target requires its user to be logged in at the GUI, although
-  Roused itself can [start before login](#run-roused-before-login);
+  Roused itself can [start before login](#run-roused-as-a-service);
 - a Roused executable in a stable location;
 - target services already defined and bootstrapped as current-user
   LaunchAgents in `gui/$UID`, controllable through start and stop commands, or
@@ -70,8 +70,8 @@ tar -xzf roused-macos-arm64.tar.gz
 ./roused-macos-arm64/roused --help
 ```
 
-Move the executable to a stable, user-writable absolute path before generating
-a gateway LaunchAgent. Nightly binaries are not code-signed or notarized.
+Move the executable to a stable, user-writable absolute path before installing
+the gateway service. Nightly binaries are not code-signed or notarized.
 
 ## Quick start
 
@@ -177,8 +177,6 @@ The command interfaces are:
 roused <config.toml>
 roused init-config OUTPUT
 roused check-config CONFIG
-roused init-gateway-plist --label LABEL --config CONFIG --output OUTPUT \
-  [--log-dir DIRECTORY] [--program PROGRAM]
 roused service install --config CONFIG [--user USER] \
   [--log-dir DIRECTORY] [--program PROGRAM]
 roused service <uninstall|start|stop|restart|status>
@@ -186,7 +184,7 @@ roused service <uninstall|start|stop|restart|status>
 
 Use `roused --help` or a command's `--help` for concise usage information.
 Argument and configuration errors are reported as `roused: ...` and exit with
-status 2. Both generation commands refuse to overwrite an existing output.
+status 2. `init-config` refuses to overwrite an existing output.
 
 ## Configuration reference
 
@@ -437,7 +435,7 @@ teardown, while services are still handled concurrently. If cleanup has not
 completed after 25 seconds, Roused proceeds with Pingora shutdown and the
 unfinished best-effort cleanup may be interrupted. A request that remains
 active past the five-second drain deadline may likewise be cut off during
-Pingora's following one-second grace. Generated plists allow 30 seconds as a
+Pingora's following one-second grace. The installed plist allows 30 seconds as a
 launchd safety ceiling; that ceiling does not delay an earlier process exit.
 
 `SIGKILL`, a crash, or an unhandled terminating signal cannot run cleanup. If
@@ -448,7 +446,7 @@ under a fresh idle grace period, and later requests reset that new deadline
 normally.
 
 A service restart is indistinguishable from a permanent stop to the old
-gateway. In particular, `brew services restart roused` is a stop followed by a
+gateway. In particular, `roused service restart` is a stop followed by a
 start, not a configuration reload signal. The old gateway cleans up quiescent
 targets; the replacement does not eagerly start them again. A target left
 running by conservative cleanup is adopted under the replacement gateway's
@@ -459,23 +457,21 @@ five-second upgrade delay before its one-second graceful period, so a prompt
 `SIGQUIT` takes about six seconds after cleanup. It is not a Roused
 configuration-reload interface.
 
-## Run Roused before login
+## Run Roused as a service
 
-A LaunchAgent, including one started by `brew services`, runs only after its
-user logs in at the GUI. On a headless Mac, install Roused as a LaunchDaemon
-instead. It starts at boot, after the FileVault data volume is unlocked, and
-still runs as your regular user rather than root:
+After the foreground smoke test succeeds, stop that process and install Roused
+as a LaunchDaemon. It starts at boot, after the FileVault data volume is
+unlocked and before anyone logs in at the GUI, and runs as your regular user
+rather than root:
 
 ```sh
 sudo roused service install --config /absolute/path/to/roused.toml
 ```
 
 `--user` defaults to the user who ran `sudo`, and `--log-dir` to that user's
-`~/Library/Logs`. For a Homebrew installation, stop the per-user service first
-and keep its log directory:
+`~/Library/Logs`. For a Homebrew installation, use its stable paths:
 
 ```sh
-brew services stop roused
 sudo /opt/homebrew/bin/roused service install \
   --config /opt/homebrew/etc/roused/roused.toml \
   --log-dir /opt/homebrew/var/log/roused \
@@ -492,83 +488,50 @@ Then manage it with:
 | `sudo roused service start` | Start an installed but stopped service. |
 | `sudo roused service uninstall` | Stop and remove the LaunchDaemon, keeping the configuration and logs. |
 
-Do not run `brew services start roused` while the LaunchDaemon is installed:
-both would compete for the same ports.
+`install` refuses to run while a LaunchAgent with the same label exists, because
+both would compete for the same ports. Unload that agent and remove its plist
+first.
+
+Upgrading the executable does not restart a running gateway. After
+`brew upgrade roused`, run `/opt/homebrew/bin/roused service restart`. Uninstall
+the service before removing the executable; otherwise launchd keeps trying to
+start the missing program.
 
 Before login, Roused proxies to services that are already listening, but it
 cannot wake a LaunchAgent because `gui/$UID` does not exist yet. Those requests
 keep receiving the loading response until the user logs in. A `start_command`
 runs before login too, but fails if it needs the GUI session.
 
-## Run Roused at login
+### Logs and restarts
 
-After the foreground smoke test succeeds, generate the gateway's current-user
-LaunchAgent plist at a new, absolute output path:
+An explicit `--config`, `--program`, or `--log-dir` must be an absolute path,
+and the log directory must already exist and be writable by the gateway's user.
+Explicit program-path spelling is preserved, so `--program` can deliberately
+name a stable symlink. If it is omitted, Roused uses the absolute path of its
+current executable.
 
-```sh
-/bin/mkdir -p "$HOME/Library/Logs"
-roused init-gateway-plist \
-  --label net.example.roused \
-  --config /absolute/path/to/roused.toml \
-  --output "$HOME/Library/LaunchAgents/net.example.roused.plist" \
-  --program /stable/absolute/path/to/roused
-/usr/bin/plutil -lint \
-  "$HOME/Library/LaunchAgents/net.example.roused.plist"
-/bin/launchctl bootstrap "gui/$(id -u)" \
-  "$HOME/Library/LaunchAgents/net.example.roused.plist"
-```
-
-`--config`, `--output`, and an explicit `--program` or `--log-dir` must be
-written as lexical absolute paths. With no `--log-dir`, Roused reads `HOME`
-from its command environment and uses `$HOME/Library/Logs`, the macOS
-user-domain log location appropriate for an unprivileged LaunchAgent.
-`/var/log` is a system location and is not used by this workflow. The selected
-directory must already exist. If `HOME` is unavailable or the default is
-missing or not a directory, the command reports the problem; pass `--log-dir`
-to select another existing directory. Explicit program-path spelling is
-preserved, so `--program` can deliberately name a stable installed or Homebrew
-symlink. If `--program` is omitted, Roused derives the absolute path of its
-current executable. The command validates the configuration, safely escapes
-the generated XML, and refuses to overwrite an existing output.
-
-The generated plist sets `ExitTimeOut=30`, giving the coordinated shutdown a
-launchd safety window before forced termination; it is not a fixed wait when
-Roused exits sooner. It sends stdout to
-`<label>.stdout.log` and stderr to `<label>.stderr.log` inside the selected
-directory. Deriving the names from the launchd label keeps separately labeled
-gateway instances from sharing log files. Roused's INFO/WARN lifecycle logs—including wake attempts and results,
+The service sends stdout to `<label>.stdout.log` and stderr to
+`<label>.stderr.log` inside the log directory. The default label is
+`io.github.zhyu.roused`; pass `--label` to every `service` command to use
+another. Roused's INFO/WARN lifecycle logs—including wake attempts and results,
 stop-check outcomes and timeouts, and target-stop attempts and results—and
-startup diagnostics are written to stderr; stdout is captured separately.
-Runtime log records begin with a UTC RFC 3339 timestamp at second precision,
-followed by the level and module target. launchd creates missing log files when
-it starts the job. The generator
-creates only the selected plist: it does not create directories or log files,
-probe directory writability, bootstrap the job, invoke `launchctl`, or inspect
-or change target plists. Ensure the directory is writable before bootstrapping
-the plist. No automatic log rotation or size cap is configured. Follow the
-logs with:
+startup diagnostics are written to stderr. Runtime log records begin with a UTC
+RFC 3339 timestamp at second precision, followed by the level and module
+target. No automatic log rotation or size cap is configured. Follow the logs
+with:
 
 ```sh
-/usr/bin/tail -F "$HOME/Library/Logs/net.example.roused.stderr.log"
+/usr/bin/tail -F "$HOME/Library/Logs/io.github.zhyu.roused.stderr.log"
 ```
 
-When Roused runs in the foreground, its logs continue to appear on the
-terminal's stderr rather than in these launchd-selected files.
+When Roused runs in the foreground, its logs appear on the terminal's stderr
+instead.
 
-The generated plist uses `RunAtLoad=true` and `KeepAlive=true`, so launchd
-starts and restarts the gateway after you bootstrap it manually. A deliberate
-stop or restart first invokes the bounded cleanup described above. After a
-crash, any surviving configured target is adopted with a fresh in-memory idle
-grace period.
-
-To unload the generated gateway job, address its current-user service target:
-
-```sh
-/bin/launchctl bootout "gui/$(id -u)/net.example.roused"
-```
-
-Manage target jobs separately according to their own setup. None of these
-LaunchAgent operations needs `sudo` or writes under `/Library`.
+The installed plist uses `RunAtLoad=true` and `KeepAlive=true`, so launchd
+starts the gateway and replaces it after it exits. A deliberate stop or restart
+first invokes the bounded cleanup described above; `ExitTimeOut=30` gives it a
+launchd safety window and is not a fixed wait. After a crash, any surviving
+configured target is adopted with a fresh in-memory idle grace period.
 
 ## Troubleshooting
 
@@ -581,7 +544,7 @@ LaunchAgent operations needs `sudo` or writes under `/Library`.
 | A privileged port fails to bind | Use a wildcard address (`0.0.0.0` or `::`); macOS requires root for a port below 1024 on a specific interface. |
 | A configuration or certificate edit has no effect | Restart Roused; configuration and TLS material are loaded only at startup. A restart performs the normal bounded target cleanup first. |
 | A target never stops | Check for active requests or WebSockets, a vetoed/failed stop command, a target that ignores `SIGTERM`, or an incompatible launchd `KeepAlive` policy. |
-| The gateway does not start under launchd | Inspect `$HOME/Library/Logs/<label>.stderr.log` (or the selected override) and confirm that the log directory existed and was writable before bootstrapping the plist. |
+| The gateway does not start under launchd | Inspect `$HOME/Library/Logs/<label>.stderr.log` (or the selected override) and confirm that the service's user can write to the log directory. |
 
 Roused logs service labels and lifecycle outcomes at INFO/WARN, but not request
 headers, response headers, credentials, or command argv.
