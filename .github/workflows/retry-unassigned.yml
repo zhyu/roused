@@ -1,0 +1,105 @@
+name: Retry Unassigned Jobs
+
+# GitHub cancels a job for its own runners that gets none after about 15 minutes.
+# Re-run those jobs, but never a job that started and failed or one for GetMac.
+#
+# This workflow can write to Actions and also handles pull request runs. Keep it
+# free of checkouts, and pass event values only through the environment.
+
+on:
+  workflow_run:
+    workflows:
+      - CI
+      - Release Binaries
+    types:
+      - completed
+
+permissions:
+  actions: write
+
+concurrency:
+  group: retry-unassigned-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    name: Re-run jobs that never got a runner
+    # Cancelling a run by hand concludes it as cancelled, so it is left alone.
+    if: github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+
+    steps:
+      # One job follows the run through every attempt, because GitHub limits how
+      # many workflow_run events can be chained.
+      - name: Re-run until a runner is assigned
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: repos/${{ github.repository }}/actions/runs/${{ github.event.workflow_run.id }}
+          MAX_RERUNS: "10"
+          POLL_SECONDS: "60"
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          finish() {
+            echo "$1" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          }
+
+          handled=0
+          while true; do
+            if ! run="$(gh api "$RUN")"; then
+              sleep "$POLL_SECONDS"
+              continue
+            fi
+            attempt="$(jq -r .run_attempt <<<"$run")"
+            if [[ "$(jq -r .status <<<"$run")" != completed || "$attempt" -le "$handled" ]]; then
+              sleep "$POLL_SECONDS"
+              continue
+            fi
+
+            conclusion="$(jq -r .conclusion <<<"$run")"
+            if [[ "$conclusion" != failure ]]; then
+              finish "Attempt $attempt concluded as $conclusion. Nothing to re-run."
+            fi
+
+            # A job that never got a runner is cancelled without a runner or steps.
+            # GetMac jobs wait for minutes, which a re-run would not bring back.
+            jobs="$(gh api "$RUN/attempts/$attempt/jobs?per_page=100" | jq '
+              [.jobs[]
+                | select(.conclusion != "success" and .conclusion != "skipped")
+                | {name, unassigned: (.conclusion == "cancelled"
+                    and (.runner_id // 0) == 0 and (.steps | length) == 0
+                    and (.labels | index("getmac")) == null)}]')"
+            if ! jq -e 'length > 0 and all(.unassigned)' <<<"$jobs" >/dev/null; then
+              finish "Attempt $attempt has a job that failed for another reason. Not re-running."
+            fi
+
+            # An older run must not cancel or replace the work of a newer one. Fork
+            # pull requests can reuse a branch name, so compare the repository too.
+            newer="$(gh api --method GET \
+              "repos/$GITHUB_REPOSITORY/actions/workflows/$(jq -r .workflow_id <<<"$run")/runs" \
+              -f branch="$(jq -r .head_branch <<<"$run")" -F per_page=100 \
+              | jq --argjson run "$run" '
+                [.workflow_runs[]
+                  | select(.id > $run.id
+                      and .head_repository.id == $run.head_repository.id
+                      and (.event == "pull_request") == ($run.event == "pull_request"))]
+                | length')"
+            if [[ "$newer" -gt 0 ]]; then
+              finish "A newer run exists for this branch. Not re-running."
+            fi
+
+            if [[ "$attempt" -gt "$MAX_RERUNS" ]]; then
+              message="No runner was assigned after $MAX_RERUNS re-runs. This is a GitHub capacity problem, not a test failure."
+              echo "$message" >> "$GITHUB_STEP_SUMMARY"
+              echo "::error title=No runner assigned::$message"
+              exit 1
+            fi
+
+            echo "Attempt $attempt got no runner for: $(jq -r 'map(.name) | join(", ")' <<<"$jobs"). Re-running."
+            gh api --method POST "$RUN/rerun-failed-jobs" >/dev/null
+            handled="$attempt"
+            sleep "$POLL_SECONDS"
+          done
