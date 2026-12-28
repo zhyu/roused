@@ -11,7 +11,7 @@
 
 Before editing, read the README and the parts of the implementation and tests
 relevant to the request. Do not revive superseded proxy engines, privileged
-brokers, system LaunchDaemons, containers, or direct target-process designs.
+brokers, containers, or direct target-process designs.
 
 ## Scope discipline
 
@@ -30,11 +30,15 @@ brokers, system LaunchDaemons, containers, or direct target-process designs.
 
 - Target macOS only. Cross-platform abstractions are outside the current
   product contract.
-- Never use or request `sudo`, root access, `/Library/LaunchDaemons`, a
-  privileged broker, or system-domain launchd operations.
-- Runtime lifecycle operations and integration tests may address only
-  current-user jobs in `gui/$UID`.
-- Use loopback fixtures and uniquely labeled disposable LaunchAgents in tests.
+- `roused service` is the only code that may require root, write
+  `/Library/LaunchDaemons`, or change the system launchd domain, and only for
+  the gateway's own job. The gateway itself must always run as a regular user.
+- Never use `sudo` or a privileged broker at runtime. Runtime lifecycle
+  operations may address only current-user jobs in `gui/$UID`.
+- Integration tests may address only `gui/$UID`, except the ignored
+  `tests/system_service.rs` test. Run that test only in CI or when the user
+  explicitly asks.
+- Use loopback fixtures and uniquely labeled disposable launchd jobs in tests.
   Never inspect or operate the user's existing services, plists, application
   data, volumes, or privacy settings.
 - Roused consumes already-configured launchd labels, or operator-supplied start
@@ -56,7 +60,7 @@ brokers, system LaunchDaemons, containers, or direct target-process designs.
   `Proxy-Authorization` and the bounded hop-by-hop fields.
 - Keep exactly one total upstream attempt. A POST must produce exactly one
   upstream submission; do not add automatic replay or retry behavior.
-- Keep launchd commands in the current-user domain and label-based. Target
+- Keep target launchd commands in the current-user domain and label-based. Target
   shutdown remains best-effort `SIGTERM`, without PID discovery, drain logic,
   or escalation.
 - Execute `start_command`, `stop_command`, and `can_stop_command` as direct

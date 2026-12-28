@@ -525,6 +525,8 @@ fn cli_help_and_argument_errors_are_concise_and_use_exit_code_two() {
         vec!["init-config", "--help"],
         vec!["check-config", "--help"],
         vec!["init-gateway-plist", "--help"],
+        vec!["service", "--help"],
+        vec!["service", "install", "--help"],
     ] {
         let mut command = roused_command();
         command.args(&arguments);
@@ -563,12 +565,37 @@ fn cli_help_and_argument_errors_are_concise_and_use_exit_code_two() {
         vec!["check-config", "one.toml", "two.toml"],
         vec!["init-gateway-plist"],
         vec!["init-gateway-plist", "--unknown"],
+        vec!["service"],
+        vec!["service", "install"],
+        vec!["service", "status", "--label", "../invalid"],
     ] {
         let mut command = roused_command();
         command.args(arguments);
         let output = run_to_exit(command);
         assert_exit_2(&output);
         assert!(stderr(&output).trim().len() > "roused:".len());
+    }
+}
+
+#[test]
+fn service_commands_report_a_gateway_that_is_not_installed() {
+    let label = format!("net.test.roused.absent.{}", std::process::id());
+    let mut status = roused_command();
+    status.args(["service", "status", "--label", &label]);
+    let status = run_to_exit(status);
+    assert_eq!(status.status.code(), Some(1));
+    assert!(stdout(&status).contains("not installed"));
+
+    for action in ["uninstall", "start", "stop", "restart"] {
+        let mut command = roused_command();
+        command.args(["service", action, "--label", &label]);
+        let output = run_to_exit(command);
+        assert_exit_2(&output);
+        assert!(
+            stderr(&output).contains("not installed"),
+            "{}",
+            stderr(&output)
+        );
     }
 }
 

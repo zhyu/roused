@@ -35,7 +35,8 @@ logging the raw ClientHello. Use the optional `[tls]` listener for HTTPS.
 
 ## Requirements and security warning
 
-- macOS with a logged-in GUI user session;
+- macOS; waking a target requires its user to be logged in at the GUI, although
+  Roused itself can [start before login](#run-roused-before-login);
 - a Roused executable in a stable location;
 - target services already defined and bootstrapped as current-user
   LaunchAgents in `gui/$UID`, controllable through start and stop commands, or
@@ -178,6 +179,9 @@ roused init-config OUTPUT
 roused check-config CONFIG
 roused init-gateway-plist --label LABEL --config CONFIG --output OUTPUT \
   [--log-dir DIRECTORY] [--program PROGRAM]
+roused service install --config CONFIG [--user USER] \
+  [--log-dir DIRECTORY] [--program PROGRAM]
+roused service <uninstall|start|stop|restart|status>
 ```
 
 Use `roused --help` or a command's `--help` for concise usage information.
@@ -455,6 +459,47 @@ five-second upgrade delay before its one-second graceful period, so a prompt
 `SIGQUIT` takes about six seconds after cleanup. It is not a Roused
 configuration-reload interface.
 
+## Run Roused before login
+
+A LaunchAgent, including one started by `brew services`, runs only after its
+user logs in at the GUI. On a headless Mac, install Roused as a LaunchDaemon
+instead. It starts at boot, after the FileVault data volume is unlocked, and
+still runs as your regular user rather than root:
+
+```sh
+sudo roused service install --config /absolute/path/to/roused.toml
+```
+
+`--user` defaults to the user who ran `sudo`, and `--log-dir` to that user's
+`~/Library/Logs`. For a Homebrew installation, stop the per-user service first
+and keep its log directory:
+
+```sh
+brew services stop roused
+sudo /opt/homebrew/bin/roused service install \
+  --config /opt/homebrew/etc/roused/roused.toml \
+  --log-dir /opt/homebrew/var/log/roused \
+  --program /opt/homebrew/opt/roused/bin/roused
+```
+
+Then manage it with:
+
+| Command | Effect |
+| --- | --- |
+| `roused service status` | Show the state, process, and paths. Exits with status 1 when Roused is not running. |
+| `roused service restart` | Validate the configuration and restart, as the gateway's own user or with `sudo`. Use this after changing the configuration, renewing a certificate, or upgrading Roused. |
+| `sudo roused service stop` | Stop until the next `start` or boot. |
+| `sudo roused service start` | Start an installed but stopped service. |
+| `sudo roused service uninstall` | Stop and remove the LaunchDaemon, keeping the configuration and logs. |
+
+Do not run `brew services start roused` while the LaunchDaemon is installed:
+both would compete for the same ports.
+
+Before login, Roused proxies to services that are already listening, but it
+cannot wake a LaunchAgent because `gui/$UID` does not exist yet. Those requests
+keep receiving the loading response until the user logs in. A `start_command`
+runs before login too, but fails if it needs the GUI session.
+
 ## Run Roused at login
 
 After the foreground smoke test succeeds, generate the gateway's current-user
@@ -523,13 +568,13 @@ To unload the generated gateway job, address its current-user service target:
 ```
 
 Manage target jobs separately according to their own setup. None of these
-gateway operations needs `sudo` or writes under `/Library`.
+LaunchAgent operations needs `sudo` or writes under `/Library`.
 
 ## Troubleshooting
 
 | Symptom | Check |
 | --- | --- |
-| Repeated `503` responses | Confirm the target job is bootstrapped in `gui/$UID`, its label matches the configuration, and it listens on the configured loopback socket after kickstart. |
+| Repeated `503` responses | Confirm the user is logged in at the GUI, the target job is bootstrapped in `gui/$UID`, its label matches the configuration, and it listens on the configured loopback socket after kickstart. |
 | `421 Misdirected Request` | Confirm the request `Host` matches `services[].host`; an included port must equal the local listener port that accepted the connection. |
 | An HTTPS URL closes without a response | A TLS ClientHello reached the plain HTTP listener. Use the configured `[tls].listen` port. |
 | TLS startup fails | Confirm `tls.cert` and `tls.key` are absolute paths, the key matches the certificate, and the certificate covers every configured hostname. |
@@ -543,7 +588,8 @@ headers, response headers, credentials, or command argv.
 
 ## Current limitations
 
-- macOS only, and launchd services only in the current user's `gui/$UID`;
+- macOS only, and launchd services only in the current user's `gui/$UID`, which
+  cannot be woken before that user logs in;
 - HTTP/1.1 only, over plain HTTP or optional TLS; there is no HTTP/2 or HTTP/3,
   public-access hardening, or gateway authentication;
 - one operator-supplied TLS certificate/key pair with no ACME client, SNI
