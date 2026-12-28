@@ -736,9 +736,11 @@ fn cookie_websocket_echo_survives_more_than_sixty_idle_seconds() {
         "com.openai.roused.test.websocket.{}",
         runtime_token("lease")
     );
+    // The idle clock starts with the gateway, so the timeout must outlast a slow
+    // startup before the handshake below takes its lease.
     let proxy = ProxyProcess::spawn_with_stderr_capture(move |listen| {
         format!(
-            "listen = \"{listen}\"\n\n[[services]]\nhost = \"ws.apps.test\"\nupstream = \"{fixture_address}\"\nlaunchd_label = \"{launchd_label}\"\nidle_timeout_seconds = 1\n"
+            "listen = \"{listen}\"\n\n[[services]]\nhost = \"ws.apps.test\"\nupstream = \"{fixture_address}\"\nlaunchd_label = \"{launchd_label}\"\nidle_timeout_seconds = 5\n"
         )
     });
     let original_host = format!("Ws.ApPs.TeSt.:{}", proxy.address().port());
