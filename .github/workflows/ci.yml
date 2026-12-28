@@ -21,7 +21,7 @@ env:
 jobs:
   test:
     name: Format, lint, and test (macOS arm64)
-    runs-on: macos-15
+    runs-on: macos-latest
 
     steps:
       - name: Check out repository

@@ -27,7 +27,11 @@ jobs:
   build:
     name: Build roused-macos-arm64
     needs: checks
-    runs-on: macos-15
+    runs-on: macos-latest
+    env:
+      # rustc already defaults to 11.0 on arm64, but C dependencies otherwise
+      # default to the runner's SDK version. Keep both independent of the image.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
 
     steps:
       - name: Check out repository
