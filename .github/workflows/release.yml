@@ -23,6 +23,8 @@ jobs:
   checks:
     name: Run required checks
     uses: ./.github/workflows/ci.yml
+    secrets:
+      GETMAC_USAGE_KEY: ${{ secrets.GETMAC_USAGE_KEY }}
 
   build:
     name: Build roused-macos-arm64
