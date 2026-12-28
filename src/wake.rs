@@ -1,19 +1,10 @@
-use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::net::TcpStream;
-use tokio::process::Command;
-use tokio::time::timeout;
-
-const LAUNCHCTL_PATH: &str = "/bin/launchctl";
-const READINESS_TIMEOUT: Duration = Duration::from_millis(100);
-pub(crate) const LAUNCH_TIMEOUT: Duration = Duration::from_secs(5);
-pub(crate) const RETRY_COOLDOWN: Duration = Duration::from_secs(5);
+use crate::control::{ServiceControl, run_command};
 
 pub(crate) struct WakeTarget {
-    launchd_label: String,
-    user_id: u32,
+    control: Arc<ServiceControl>,
     state: Mutex<LaunchState>,
     launcher: Arc<dyn Launcher>,
 }
@@ -29,42 +20,19 @@ pub(crate) trait Launcher: Send + Sync {
     fn start(&self, target: Arc<WakeTarget>);
 }
 
-struct LaunchctlLauncher;
-
-#[derive(Debug, Eq, PartialEq)]
-enum LaunchOutcome {
-    Succeeded,
-    Failed,
-    TimedOut,
-}
-
-#[derive(Debug, Eq, PartialEq)]
-struct CommandSpec {
-    program: &'static str,
-    arguments: [String; 2],
-    timeout: Duration,
-}
-
-pub(crate) async fn upstream_is_ready(upstream: std::net::SocketAddr) -> bool {
-    matches!(
-        timeout(READINESS_TIMEOUT, TcpStream::connect(upstream)).await,
-        Ok(Ok(_))
-    )
-}
+struct CommandLauncher;
 
 impl WakeTarget {
-    pub(crate) fn new(launchd_label: String, user_id: u32) -> Arc<Self> {
-        Self::with_launcher(launchd_label, user_id, Arc::new(LaunchctlLauncher))
+    pub(crate) fn new(control: Arc<ServiceControl>) -> Arc<Self> {
+        Self::with_launcher(control, Arc::new(CommandLauncher))
     }
 
     pub(crate) fn with_launcher(
-        launchd_label: String,
-        user_id: u32,
+        control: Arc<ServiceControl>,
         launcher: Arc<dyn Launcher>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            launchd_label,
-            user_id,
+            control,
             state: Mutex::new(LaunchState::Eligible),
             launcher,
         })
@@ -106,70 +74,25 @@ impl WakeTarget {
         }
     }
 
-    fn launch_finished_at(&self, now: Instant) {
+    fn launch_finished_at(&self, now: Instant, cooldown: Duration) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        *state = LaunchState::CoolingDownUntil(now + RETRY_COOLDOWN);
-    }
-
-    fn command_spec(&self) -> CommandSpec {
-        CommandSpec {
-            program: LAUNCHCTL_PATH,
-            arguments: [
-                "kickstart".to_owned(),
-                format!("gui/{}/{}", self.user_id, self.launchd_label),
-            ],
-            timeout: LAUNCH_TIMEOUT,
-        }
+        *state = LaunchState::CoolingDownUntil(now + cooldown);
     }
 }
 
-impl Launcher for LaunchctlLauncher {
+impl Launcher for CommandLauncher {
     fn start(&self, target: Arc<WakeTarget>) {
         tokio::spawn(async move {
+            let control = &target.control;
             log::info!(
-                "launchctl kickstart started for configured service {}",
-                target.launchd_label
+                "{} started for configured service {}",
+                control.start_action(),
+                control.name()
             );
-            let outcome = run_bounded_command(target.command_spec()).await;
-            target.launch_finished_at(Instant::now());
-            match outcome {
-                LaunchOutcome::Succeeded => log::info!(
-                    "launchctl kickstart completed for configured service {}",
-                    target.launchd_label
-                ),
-                LaunchOutcome::Failed => log::warn!(
-                    "launchctl kickstart failed for configured service {}",
-                    target.launchd_label
-                ),
-                LaunchOutcome::TimedOut => log::warn!(
-                    "launchctl kickstart timed out for configured service {}",
-                    target.launchd_label
-                ),
-            }
+            let outcome = run_command(&control.start_spec()).await;
+            target.launch_finished_at(Instant::now(), control.cooldown_after_start(&outcome));
+            outcome.log(module_path!(), control.start_action(), control.name());
         });
-    }
-}
-
-async fn run_bounded_command(spec: CommandSpec) -> LaunchOutcome {
-    let mut command = Command::new(spec.program);
-    command
-        .args(spec.arguments)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-
-    let Ok(mut child) = command.spawn() else {
-        return LaunchOutcome::Failed;
-    };
-    match timeout(spec.timeout, child.wait()).await {
-        Ok(Ok(status)) if status.success() => LaunchOutcome::Succeeded,
-        Ok(_) => LaunchOutcome::Failed,
-        Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            LaunchOutcome::TimedOut
-        }
     }
 }
 
@@ -181,7 +104,7 @@ pub(crate) fn current_user_id() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
+    use crate::control::RETRY_COOLDOWN;
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -196,10 +119,17 @@ mod tests {
         }
     }
 
+    fn control() -> Arc<ServiceControl> {
+        Arc::new(ServiceControl::Launchd {
+            label: "net.test.wake".to_owned(),
+            user_id: 501,
+        })
+    }
+
     #[test]
     fn concurrent_requests_and_cooldown_deduplicate_launches() {
         let launcher = Arc::new(CountingLauncher::default());
-        let target = WakeTarget::with_launcher("net.test.wake".to_owned(), 501, launcher.clone());
+        let target = WakeTarget::with_launcher(control(), launcher.clone());
         let barrier = Arc::new(Barrier::new(20));
         std::thread::scope(|scope| {
             for _ in 0..20 {
@@ -215,7 +145,7 @@ mod tests {
         assert!(target.launch_in_progress());
 
         let finished = Instant::now();
-        target.launch_finished_at(finished);
+        target.launch_finished_at(finished, RETRY_COOLDOWN);
         assert!(!target.launch_in_progress());
         for offset in [
             Duration::ZERO,
@@ -231,67 +161,15 @@ mod tests {
     }
 
     #[test]
-    fn launchctl_command_is_fixed_and_has_no_force_flag() {
-        let target = WakeTarget::new("net.test.wake".to_owned(), 502);
-        assert_eq!(
-            target.command_spec(),
-            CommandSpec {
-                program: "/bin/launchctl",
-                arguments: ["kickstart".to_owned(), "gui/502/net.test.wake".to_owned()],
-                timeout: Duration::from_secs(5),
-            }
-        );
-        assert!(
-            !target
-                .command_spec()
-                .arguments
-                .iter()
-                .any(|value| value == "-k")
-        );
-    }
-
-    #[test]
     fn intentional_stop_makes_the_next_wake_immediately_eligible() {
         let launcher = Arc::new(CountingLauncher::default());
-        let target = WakeTarget::with_launcher("net.test.wake".to_owned(), 501, launcher.clone());
+        let target = WakeTarget::with_launcher(control(), launcher.clone());
         target.request_launch();
         assert_eq!(launcher.calls.load(Ordering::SeqCst), 1);
-        target.launch_finished_at(Instant::now());
+        target.launch_finished_at(Instant::now(), RETRY_COOLDOWN);
 
         target.allow_launch_after_stop();
         target.request_launch();
         assert_eq!(launcher.calls.load(Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test]
-    async fn bounded_command_reports_failure_and_timeout() {
-        let failed = run_bounded_command(CommandSpec {
-            program: "/path/that/does/not/exist",
-            arguments: [String::new(), String::new()],
-            timeout: Duration::from_secs(5),
-        })
-        .await;
-        assert_eq!(failed, LaunchOutcome::Failed);
-
-        let timed_out = run_bounded_command(CommandSpec {
-            program: "/usr/bin/yes",
-            arguments: ["bounded".to_owned(), "launch".to_owned()],
-            timeout: Duration::from_millis(20),
-        })
-        .await;
-        assert_eq!(timed_out, LaunchOutcome::TimedOut);
-    }
-
-    #[tokio::test]
-    async fn readiness_reflects_the_loopback_listener() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        assert!(upstream_is_ready(address).await);
-        drop(listener);
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while upstream_is_ready(address).await && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(!upstream_is_ready(address).await);
     }
 }

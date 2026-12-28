@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::signal::unix::{SignalKind, signal};
 
-const GATEWAY_CLEANUP_WAIT_TIMEOUT_SECONDS: u64 = 20;
+const GATEWAY_CLEANUP_WAIT_TIMEOUT_SECONDS: u64 = 25;
 const GATEWAY_GRACE_PERIOD_SECONDS: u64 = 1;
 const GATEWAY_RUNTIME_SHUTDOWN_TIMEOUT_SECONDS: u64 = 0;
 

@@ -2,8 +2,8 @@
 
 Roused is a macOS activation reverse proxy for lightly used web services. It
 routes HTTP/1.1 requests by hostname over plain HTTP or an optional TLS
-listener, wakes an existing current-user LaunchAgent when its service is
-unavailable, proxies requests while the service is running, and requests
+listener, wakes an existing current-user LaunchAgent, or runs a configured start
+command, when its service is unavailable, proxies requests while the service is running, and requests
 shutdown after the service has been idle long enough.
 
 The bounded MVP is implemented and usable. It is intentionally designed for a
@@ -24,7 +24,8 @@ logging the raw ClientHello. Use the optional `[tls]` listener for HTTPS.
    immediately.
 3. If the target is not ready, Roused asks launchd to start its already-loaded
    current-user LaunchAgent and returns a temporary `503`. The client retries
-   later; Roused never replays the original request.
+   later; Roused never replays the original request. A service can instead use
+   its own [start and stop commands](#start-and-stop-commands).
 4. Proxied requests keep the target active until their uploads, responses, or
    WebSocket connections finish.
 5. Once the target is idle, an optional external check may veto shutdown.
@@ -37,7 +38,8 @@ logging the raw ClientHello. Use the optional `[tls]` listener for HTTPS.
 - macOS with a logged-in GUI user session;
 - a Roused executable in a stable location;
 - target services already defined and bootstrapped as current-user
-  LaunchAgents in `gui/$UID`; and
+  LaunchAgents in `gui/$UID`, controllable through start and stop commands, or
+  running independently of Roused; and
 - DNS or client host configuration that points each configured hostname to the
   Mac running Roused.
 
@@ -192,8 +194,9 @@ status 2. Both generation commands refuse to overwrite an existing output.
 | `tls.key` | with `[tls]` | Absolute path to the matching PEM private key. |
 | `services[].host` | yes | ASCII DNS hostname without a port. Matching is case-insensitive and accepts one terminal dot or the connection's listener port on requests. |
 | `services[].upstream` | yes | Literal loopback IP socket with a nonzero port. |
-| `services[].launchd_label` | unless `managed = false` | Label of an already-bootstrapped job in `gui/$UID`. |
-| `services[].managed` | no | Defaults to `true`. Set to `false` for a proxy-only service that Roused never starts or stops. |
+| `services[].launchd_label` | one of three | Label of an already-bootstrapped job in `gui/$UID`. |
+| `services[].start_command`, `services[].stop_command` | one of three | Nonempty direct argv pair that starts and stops the service instead of launchd. Each executable must be an absolute path. |
+| `services[].managed` | one of three | Set to `false` for a proxy-only service that Roused never starts or stops. Defaults to `true`. |
 | `services[].rewrite_https_origin` | no | Defaults to `false`. Set to `true` for an upstream that accepts only its own `http` origin. |
 | `services[].idle_timeout_seconds` | no | Nonzero idle interval; defaults to 1,800 seconds. |
 | `services[].can_stop_command` | no | Nonempty direct argv. The executable in element zero must be an absolute path. |
@@ -201,6 +204,49 @@ status 2. Both generation commands refuse to overwrite an existing output.
 At least one service is required. Normalized hosts, upstreams, and launchd
 labels must be unique. Unknown fields and any invalid entry reject the entire
 configuration.
+
+Each service uses exactly one of `launchd_label`, `start_command` with
+`stop_command`, or `managed = false`. An entry with none of them, or a mixture,
+is rejected, so a forgotten label cannot silently disable lifecycle management.
+
+### Start and stop commands
+
+A service that ships its own control CLI can be managed through it:
+
+```toml
+[[services]]
+host = "desktop.apps.home.arpa"
+upstream = "127.0.0.1:9004"
+start_command = ["/absolute/path/to/cli", "start"]
+stop_command = ["/absolute/path/to/cli", "stop"]
+idle_timeout_seconds = 1800
+can_stop_command = ["/absolute/path/to/cli-can-stop"]
+```
+
+Requests, the idle timer, `can_stop_command`, and gateway-shutdown cleanup work
+as they do for a launchd service. The commands follow these rules:
+
+- They run directly as the Roused user, without a shell, with stdin, stdout,
+  and stderr discarded. launchd provides a short `PATH`; a CLI that needs more
+  can be run through `/usr/bin/env` with an explicit `PATH=...` argument.
+- `start_command` must start the service and exit. After 30 seconds Roused kills
+  the command and whatever remains in its process group.
+- Both must be safe to repeat, including stopping a service that is not running.
+  Roused may stop a service that it did not start.
+- Only the port shows whether a command worked; exit status 0 alone does not.
+  After a successful start command, Roused allows 30 seconds for the port to
+  open before running it again. After a failed one it waits 5 seconds.
+- `stop_command` has 10 seconds in total to finish and for the port to close.
+  Meanwhile, requests receive the loading response, and the service is not
+  started again. If the port is still open afterward, or the command failed with
+  the port open, Roused logs a warning and tries again after another full
+  `idle_timeout_seconds`.
+
+Roused only sees traffic that passes through it. If a service also carries
+sessions outside the proxy, such as WebRTC media, use `can_stop_command` to
+protect them.
+
+### Proxy-only services
 
 A service that is always running, or that something else starts and stops, can
 be proxy-only:
@@ -213,13 +259,12 @@ managed = false
 ```
 
 Roused only forwards requests to it: there is no wake, idle timer, stop check,
-or shutdown cleanup. `launchd_label`, `idle_timeout_seconds`, and
-`can_stop_command` are rejected alongside `managed = false`. An entry with
-neither `launchd_label` nor `managed = false` is also rejected, so a forgotten
-label cannot silently disable lifecycle management. While the upstream is not
-accepting connections, requests receive `502 Bad Gateway` with
-`Cache-Control: no-store` and body `upstream unavailable\n`, not the loading
-response.
+or shutdown cleanup. The other lifecycle fields are rejected alongside
+`managed = false`. While the upstream is not accepting connections, requests
+receive `502 Bad Gateway` with `Cache-Control: no-store` and body
+`upstream unavailable\n`, not the loading response.
+
+### Upstreams that check Origin
 
 Some upstreams serve only plain HTTP and reject a browser's `Origin` unless it
 is `http://` plus the request's `Host`, so their pages load over HTTPS but every
@@ -228,6 +273,8 @@ On the TLS listener, an `Origin` equal to `https://` plus the request's own
 `Host` is then sent upstream with the `http` scheme. Any other origin, including
 one from another site, is forwarded unchanged so the upstream can still reject
 it. Requests on the plain listener are never rewritten.
+
+### TLS and startup validation
 
 `[tls]` is optional. When present, Roused opens both the plain HTTP listener
 and the TLS listener and serves the same routes on both. The certificate must
@@ -344,7 +391,8 @@ same minimum 30-second cooldown.
 This signals the job but does not unload it. If the target exits on `SIGTERM`
 and has `KeepAlive=false`, it remains stopped until a later request wakes it.
 Roused does not drain the target, escalate to `SIGKILL`, discover its PID, or
-repair its restart policy.
+repair its restart policy. For a service with a `stop_command`, see
+[Start and stop commands](#start-and-stop-commands) instead.
 
 ### Gateway shutdown and restart
 
@@ -374,14 +422,15 @@ cleanup candidate set is every configured label, including a target that was
 already running before this gateway process started.
 
 Roused waits for lifecycle cleanup to finish before handing `SIGTERM` or
-`SIGINT` to Pingora, subject to a 20-second coordination ceiling. Pingora then
+`SIGINT` to Pingora, subject to a 25-second coordination ceiling. Pingora then
 uses a one-second graceful period and a zero-second final runtime timeout. An
 empty or prompt cleanup therefore normally exits after the actual cleanup time
 plus about one second; a five-second request-drain or checker timeout normally
 exits after about six seconds. For `SIGTERM` or `SIGINT`, the longest legitimate
-sequential path for one service can approach 17 seconds including Pingora
+sequential path for one launchd service can approach 17 seconds, and for one
+service with a `stop_command` 22 seconds, including Pingora
 teardown, while services are still handled concurrently. If cleanup has not
-completed after 20 seconds, Roused proceeds with Pingora shutdown and the
+completed after 25 seconds, Roused proceeds with Pingora shutdown and the
 unfinished best-effort cleanup may be interrupted. A request that remains
 active past the five-second drain deadline may likewise be cut off during
 Pingora's following one-second grace. Generated plists allow 30 seconds as a
@@ -490,11 +539,11 @@ gateway operations needs `sudo` or writes under `/Library`.
 | The gateway does not start under launchd | Inspect `$HOME/Library/Logs/<label>.stderr.log` (or the selected override) and confirm that the log directory existed and was writable before bootstrapping the plist. |
 
 Roused logs service labels and lifecycle outcomes at INFO/WARN, but not request
-headers, response headers, credentials, or checker argv.
+headers, response headers, credentials, or command argv.
 
 ## Current limitations
 
-- macOS and current-user `gui/$UID` LaunchAgents only;
+- macOS only, and launchd services only in the current user's `gui/$UID`;
 - HTTP/1.1 only, over plain HTTP or optional TLS; there is no HTTP/2 or HTTP/3,
   public-access hardening, or gateway authentication;
 - one operator-supplied TLS certificate/key pair with no ACME client, SNI
@@ -503,7 +552,8 @@ headers, response headers, credentials, or checker argv.
 - no configuration reload, persistent lifecycle state, host aliases,
   dashboard, admin API, or metrics;
 - no target plist installation, discovery, inspection, editing, or repair;
-- no direct target-process supervision or arbitrary target command execution;
+- no direct target-process supervision; start and stop commands must hand the
+  service off and exit;
 - no cookie or redirect rewriting, and no URL-prefix support; and
 - no support guarantee for Server-Sent Events.
 

@@ -38,6 +38,10 @@ struct RawService {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     launchd_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    start_command: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stop_command: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     idle_timeout_seconds: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     can_stop_command: Option<Vec<String>>,
@@ -65,10 +69,22 @@ pub struct ServiceConfig {
     lifecycle: Option<LifecycleConfig>,
 }
 
-/// How Roused starts and stops a managed service.
+/// The commands behind a managed service's start and stop.
+#[derive(Debug, Eq, PartialEq)]
+pub enum ControlConfig {
+    Launchd {
+        label: String,
+    },
+    Commands {
+        start: Vec<String>,
+        stop: Vec<String>,
+    },
+}
+
+/// When and how Roused starts and stops a managed service.
 #[derive(Debug)]
 pub struct LifecycleConfig {
-    launchd_label: String,
+    control: ControlConfig,
     idle_timeout_seconds: u64,
     can_stop_command: Option<Vec<String>>,
 }
@@ -85,6 +101,8 @@ impl Config {
                     managed: None,
                     rewrite_https_origin: None,
                     launchd_label: Some("net.example.first-service".into()),
+                    start_command: None,
+                    stop_command: None,
                     idle_timeout_seconds: Some(DEFAULT_IDLE_TIMEOUT_SECONDS),
                     can_stop_command: None,
                 },
@@ -94,6 +112,8 @@ impl Config {
                     managed: None,
                     rewrite_https_origin: None,
                     launchd_label: Some("net.example.second-service".into()),
+                    start_command: None,
+                    stop_command: None,
                     idle_timeout_seconds: Some(DEFAULT_IDLE_TIMEOUT_SECONDS),
                     can_stop_command: None,
                 },
@@ -180,21 +200,19 @@ impl Config {
                 )));
             }
 
-            let lifecycle = parse_lifecycle(
-                raw_service.managed,
-                raw_service.launchd_label,
-                raw_service.idle_timeout_seconds,
-                raw_service.can_stop_command,
-                service_number,
-            )?;
+            let rewrite_https_origin = raw_service.rewrite_https_origin.unwrap_or(false);
+            let lifecycle = parse_lifecycle(raw_service, service_number)?;
 
             if services.contains_key(&host) {
                 return Err(ConfigError::Invalid(format!(
                     "service {service_number} duplicates normalized host {host}"
                 )));
             }
-            if let Some(lifecycle) = &lifecycle
-                && !labels.insert(lifecycle.launchd_label.clone())
+            if let Some(LifecycleConfig {
+                control: ControlConfig::Launchd { label },
+                ..
+            }) = &lifecycle
+                && !labels.insert(label.clone())
             {
                 return Err(ConfigError::Invalid(format!(
                     "service {service_number} duplicates a launchd_label"
@@ -211,7 +229,7 @@ impl Config {
                 ServiceConfig {
                     host,
                     upstream,
-                    rewrite_https_origin: raw_service.rewrite_https_origin.unwrap_or(false),
+                    rewrite_https_origin,
                     lifecycle,
                 },
             );
@@ -277,8 +295,8 @@ impl ServiceConfig {
 }
 
 impl LifecycleConfig {
-    pub fn launchd_label(&self) -> &str {
-        &self.launchd_label
+    pub fn control(&self) -> &ControlConfig {
+        &self.control
     }
 
     pub fn idle_timeout_seconds(&self) -> u64 {
@@ -291,64 +309,87 @@ impl LifecycleConfig {
 }
 
 fn parse_lifecycle(
-    managed: Option<bool>,
-    launchd_label: Option<String>,
-    idle_timeout_seconds: Option<u64>,
-    can_stop_command: Option<Vec<String>>,
+    raw: RawService,
     service_number: usize,
 ) -> Result<Option<LifecycleConfig>, ConfigError> {
-    if managed == Some(false) {
+    let invalid =
+        |message: &str| ConfigError::Invalid(format!("service {service_number} {message}"));
+
+    if raw.managed == Some(false) {
         for (field, present) in [
-            ("launchd_label", launchd_label.is_some()),
-            ("idle_timeout_seconds", idle_timeout_seconds.is_some()),
-            ("can_stop_command", can_stop_command.is_some()),
+            ("launchd_label", raw.launchd_label.is_some()),
+            ("start_command", raw.start_command.is_some()),
+            ("stop_command", raw.stop_command.is_some()),
+            ("idle_timeout_seconds", raw.idle_timeout_seconds.is_some()),
+            ("can_stop_command", raw.can_stop_command.is_some()),
         ] {
             if present {
-                return Err(ConfigError::Invalid(format!(
-                    "service {service_number} {field} cannot be used with managed = false"
+                return Err(invalid(&format!(
+                    "{field} cannot be used with managed = false"
                 )));
             }
         }
         return Ok(None);
     }
 
-    let Some(launchd_label) = launchd_label else {
-        return Err(ConfigError::Invalid(format!(
-            "service {service_number} must set launchd_label, or managed = false for proxy-only"
-        )));
+    let control = match (raw.launchd_label, raw.start_command, raw.stop_command) {
+        (Some(label), None, None) => {
+            if !valid_launchd_label(&label) {
+                return Err(invalid("launchd_label is invalid"));
+            }
+            ControlConfig::Launchd { label }
+        }
+        (None, Some(start), Some(stop)) => {
+            validate_command(&start, "start_command", service_number)?;
+            validate_command(&stop, "stop_command", service_number)?;
+            ControlConfig::Commands { start, stop }
+        }
+        (None, None, None) => {
+            return Err(invalid(
+                "must set launchd_label, start_command with stop_command, or managed = false",
+            ));
+        }
+        (Some(_), _, _) => {
+            return Err(invalid(
+                "launchd_label cannot be combined with start_command or stop_command",
+            ));
+        }
+        (None, _, _) => {
+            return Err(invalid(
+                "start_command and stop_command must be set together",
+            ));
+        }
     };
-    if !valid_launchd_label(&launchd_label) {
-        return Err(ConfigError::Invalid(format!(
-            "service {service_number} launchd_label is invalid"
-        )));
-    }
-    let idle_timeout_seconds = idle_timeout_seconds.unwrap_or(DEFAULT_IDLE_TIMEOUT_SECONDS);
+    let idle_timeout_seconds = raw
+        .idle_timeout_seconds
+        .unwrap_or(DEFAULT_IDLE_TIMEOUT_SECONDS);
     if idle_timeout_seconds == 0 {
-        return Err(ConfigError::Invalid(format!(
-            "service {service_number} idle_timeout_seconds must be greater than zero"
-        )));
+        return Err(invalid("idle_timeout_seconds must be greater than zero"));
     }
-    validate_command(can_stop_command.as_deref(), service_number)?;
+    if let Some(command) = &raw.can_stop_command {
+        validate_command(command, "can_stop_command", service_number)?;
+    }
 
     Ok(Some(LifecycleConfig {
-        launchd_label,
+        control,
         idle_timeout_seconds,
-        can_stop_command,
+        can_stop_command: raw.can_stop_command,
     }))
 }
 
-fn validate_command(command: Option<&[String]>, service_number: usize) -> Result<(), ConfigError> {
-    let Some(command) = command else {
-        return Ok(());
-    };
+fn validate_command(
+    command: &[String],
+    field: &str,
+    service_number: usize,
+) -> Result<(), ConfigError> {
     let Some(executable) = command.first() else {
         return Err(ConfigError::Invalid(format!(
-            "service {service_number} can_stop_command must not be empty"
+            "service {service_number} {field} must not be empty"
         )));
     };
-    if executable.is_empty() || !Path::new(executable).is_absolute() {
+    if !Path::new(executable).is_absolute() {
         return Err(ConfigError::Invalid(format!(
-            "service {service_number} can_stop_command executable must be an absolute path"
+            "service {service_number} {field} executable must be an absolute path"
         )));
     }
     Ok(())
@@ -489,6 +530,12 @@ upstream = "127.0.0.1:9001"
 launchd_label = "net.test.alpha"
 "#;
 
+    fn launchd(label: &str) -> ControlConfig {
+        ControlConfig::Launchd {
+            label: label.to_owned(),
+        }
+    }
+
     fn error(input: &str) -> String {
         Config::from_toml(input).unwrap_err().to_string()
     }
@@ -501,7 +548,7 @@ launchd_label = "net.test.alpha"
         assert_eq!(service.host(), "alpha.apps.test");
         assert_eq!(service.upstream(), "127.0.0.1:9001".parse().unwrap());
         let lifecycle = service.lifecycle().expect("managed service");
-        assert_eq!(lifecycle.launchd_label(), "net.test.alpha");
+        assert_eq!(lifecycle.control(), &launchd("net.test.alpha"));
         assert_eq!(lifecycle.idle_timeout_seconds(), 1_800);
         assert!(lifecycle.can_stop_command().is_none());
     }
@@ -553,14 +600,14 @@ launchd_label = "net.test.alpha"
         assert_eq!(services[0].host(), "first-service.apps.home.arpa");
         assert_eq!(services[0].upstream(), "127.0.0.1:9001".parse().unwrap());
         assert_eq!(
-            services[0].lifecycle().unwrap().launchd_label(),
-            "net.example.first-service"
+            services[0].lifecycle().unwrap().control(),
+            &launchd("net.example.first-service")
         );
         assert_eq!(services[1].host(), "second-service.apps.home.arpa");
         assert_eq!(services[1].upstream(), "127.0.0.1:9002".parse().unwrap());
         assert_eq!(
-            services[1].lifecycle().unwrap().launchd_label(),
-            "net.example.second-service"
+            services[1].lifecycle().unwrap().control(),
+            &launchd("net.example.second-service")
         );
     }
 
@@ -591,6 +638,48 @@ launchd_label = "net.test.alpha"
     }
 
     #[test]
+    fn parses_command_service_with_literal_argv() {
+        let config = Config::from_toml(&VALID.replace(
+            "launchd_label = \"net.test.alpha\"",
+            "start_command = [\"/opt/test/cli\", \"$(start)\"]\nstop_command = [\"/opt/test/cli\", \"stop\"]",
+        ))
+        .unwrap();
+        let lifecycle = config.services().next().unwrap().lifecycle().unwrap();
+        assert_eq!(
+            lifecycle.control(),
+            &ControlConfig::Commands {
+                start: vec!["/opt/test/cli".to_owned(), "$(start)".to_owned()],
+                stop: vec!["/opt/test/cli".to_owned(), "stop".to_owned()],
+            }
+        );
+        assert_eq!(lifecycle.idle_timeout_seconds(), 1_800);
+    }
+
+    #[test]
+    fn rejects_incomplete_conflicting_or_invalid_commands() {
+        let start = "start_command = [\"/opt/test/cli\"]";
+        let stop = "stop_command = [\"/opt/test/cli\"]";
+        let label = "launchd_label = \"net.test.alpha\"";
+        for (replacement, expected) in [
+            (start.to_owned(), "must be set together"),
+            (stop.to_owned(), "must be set together"),
+            (format!("{label}\n{start}\n{stop}"), "cannot be combined"),
+            (format!("{label}\n{stop}"), "cannot be combined"),
+            (
+                format!("start_command = []\n{stop}"),
+                "start_command must not be empty",
+            ),
+            (
+                format!("{start}\nstop_command = [\"cli\"]"),
+                "stop_command executable must be an absolute path",
+            ),
+        ] {
+            let message = error(&VALID.replace(label, &replacement));
+            assert!(message.contains(expected), "{message}");
+        }
+    }
+
+    #[test]
     fn origin_rewrite_is_opt_in_and_independent_of_management() {
         let config = Config::from_toml(VALID).unwrap();
         assert!(!config.services().next().unwrap().rewrite_https_origin());
@@ -615,6 +704,8 @@ launchd_label = "net.test.alpha"
         }
         for field in [
             "launchd_label = \"net.test.alpha\"",
+            "start_command = [\"/opt/test/cli\"]",
+            "stop_command = [\"/opt/test/cli\"]",
             "idle_timeout_seconds = 42",
             "can_stop_command = [\"/opt/test/check\"]",
         ] {

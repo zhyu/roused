@@ -1,8 +1,9 @@
-use crate::config::{Config, normalize_request_host};
+use crate::config::{Config, ControlConfig, normalize_request_host};
+use crate::control::{ServiceControl, upstream_is_ready};
 use crate::lifecycle::{
     IdleMonitor, RequestAdmission, RequestGate, ServiceLease, ServiceLifecycle, ShutdownCoordinator,
 };
-use crate::wake::{WakeTarget, current_user_id, upstream_is_ready};
+use crate::wake::{WakeTarget, current_user_id};
 use async_trait::async_trait;
 use bytes::Bytes;
 use http::header::{
@@ -80,10 +81,21 @@ impl RousedProxy {
             .services()
             .map(|service| {
                 let managed = service.lifecycle().map(|config| {
-                    let wake = WakeTarget::new(config.launchd_label().to_owned(), user_id);
+                    let control = Arc::new(match config.control() {
+                        ControlConfig::Launchd { label } => ServiceControl::Launchd {
+                            label: label.clone(),
+                            user_id,
+                        },
+                        ControlConfig::Commands { start, stop } => ServiceControl::Commands {
+                            host: service.host().to_owned(),
+                            upstream: service.upstream(),
+                            start: start.clone(),
+                            stop: stop.clone(),
+                        },
+                    });
+                    let wake = WakeTarget::new(Arc::clone(&control));
                     let lifecycle = ServiceLifecycle::new(
-                        config.launchd_label().to_owned(),
-                        user_id,
+                        control,
                         Duration::from_secs(config.idle_timeout_seconds()),
                         config.can_stop_command().map(<[String]>::to_vec),
                         Arc::clone(&wake),
@@ -171,6 +183,11 @@ impl ProxyHttp for RousedProxy {
         };
         if let Some(managed) = &route.managed {
             managed.lifecycle.note_request_arrival();
+            if managed.lifecycle.is_stopping() {
+                drop(context.admission.take());
+                write_loading_response(session).await?;
+                return Ok(true);
+            }
         }
 
         if upstream_is_ready(route.upstream).await {

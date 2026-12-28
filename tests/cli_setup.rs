@@ -51,7 +51,7 @@ fn init_config_is_deterministic_valid_and_demonstrates_two_services() {
     assert_eq!(
         services
             .iter()
-            .map(|service| service.lifecycle().unwrap().launchd_label())
+            .map(|service| format!("{:?}", service.lifecycle().unwrap().control()))
             .collect::<HashSet<_>>()
             .len(),
         2
